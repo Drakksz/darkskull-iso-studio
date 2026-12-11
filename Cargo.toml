@@ -1,0 +1,22 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/studio-core",
+    "crates/studio-ui",
+]
+
+[workspace.package]
+version = "1.0.0"
+edition = "2021"
+license = "MIT"
+authors = ["Drakksz"]
+repository = "https://github.com/Drakksz/darkskull-iso-studio"
+homepage = "https://github.com/Drakksz/darkskull-iso-studio"
+description = "Fast Windows 11 26H2 Obsidian Dark ISO/WIM/ESD Studio, $OEM$ 45-second patcher, wimlib-imagex engine, and Dark Skull v3.4 builder written in pure Rust."
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
