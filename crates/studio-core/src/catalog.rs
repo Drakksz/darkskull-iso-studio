@@ -101,6 +101,13 @@ pub fn known_assets() -> Vec<CatalogAsset> {
             target_rel_path: r"wimlib\wimlib-imagex.exe",
             source_label: "wimlib.net Official (1.14.5 Windows x86_64)",
         },
+        CatalogAsset {
+            id: "rufus_portable",
+            name: "Rufus Portable (USB Bootavel)",
+            description: "Official Rufus portable USB creator (GitHub pbatard/rufus latest + Authenticode verification + rufus.app).",
+            target_rel_path: r"rufus\rufus-portable.exe",
+            source_label: "GitHub pbatard/rufus (latest portable)",
+        },
     ]
 }
 
@@ -187,6 +194,14 @@ pub fn download_asset(
         "winget_offline" => download_winget_offline(&curl, &powershell, cfg, &target_path, tx, cancel),
         "defender_kit" => download_defender_kit(&curl, &powershell, cfg, &target_path, tx, cancel),
         "wimlib" => download_wimlib(&curl, &powershell, cfg, &target_path, tx, cancel),
+        "rufus_portable" => download_rufus_portable(
+            &curl,
+            &powershell,
+            &target_path,
+            asset.name,
+            tx,
+            cancel,
+        ),
         _ => Err(format!("Unsupported catalog asset id '{asset_id}'")),
     };
 
@@ -1166,7 +1181,298 @@ fn download_wimlib(
     Ok(target_exe_path.to_path_buf())
 }
 
-fn encode_utf16le_base64(script: &str) -> String {
+const RUFUS_FALLBACK_URL: &str =
+    "https://github.com/pbatard/rufus/releases/download/v4.16/rufus-4.16p.exe";
+
+/// Matches official Rufus portable executable names (`^rufus-.*p\.exe$`).
+fn is_rufus_portable_asset_name(name: &str) -> bool {
+    let trimmed = name.trim();
+    if trimmed.contains(['/', '\\', '\r', '\n']) {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    lower.starts_with("rufus-") && lower.ends_with("p.exe")
+}
+
+fn select_rufus_portable_asset(assets: &[GithubAsset]) -> Option<&GithubAsset> {
+    assets
+        .iter()
+        .find(|a| {
+            let lower = a.name.to_ascii_lowercase();
+            is_rufus_portable_asset_name(&a.name)
+                && !lower.contains("arm")
+                && !lower.contains("_x86")
+        })
+        .or_else(|| assets.iter().find(|a| is_rufus_portable_asset_name(&a.name)))
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct AuthenticodeInfo {
+    status: String,
+    #[serde(default)]
+    signer: String,
+    #[serde(default)]
+    status_message: String,
+}
+
+fn parse_authenticode_json(raw: &str) -> Result<String, String> {
+    let clean = raw.trim().trim_start_matches('\u{FEFF}');
+    if clean.is_empty() {
+        return Err("Empty output from Get-AuthenticodeSignature".to_string());
+    }
+    let info: AuthenticodeInfo = serde_json::from_str(clean)
+        .map_err(|e| format!("Failed parsing Get-AuthenticodeSignature JSON: {e}"))?;
+    if info.status.eq_ignore_ascii_case("Valid") {
+        let signer = if info.signer.trim().is_empty() {
+            "Valid Authenticode signature".to_string()
+        } else {
+            info.signer.trim().to_string()
+        };
+        Ok(signer)
+    } else {
+        Err(format!(
+            "Authenticode verification failed (Status={}): {}",
+            info.status,
+            info.status_message.trim()
+        ))
+    }
+}
+
+pub(crate) fn verify_authenticode_valid(
+    powershell: &Path,
+    file_path: &Path,
+    cancel: &Arc<AtomicBool>,
+) -> Result<String, String> {
+    check_cancelled(cancel)?;
+    if !file_path.is_file() {
+        return Err(format!(
+            "Cannot verify Authenticode signature; missing '{}'",
+            file_path.display()
+        ));
+    }
+    let ps = concat!(
+        "$ProgressPreference = 'SilentlyContinue'; ",
+        "$ErrorActionPreference = 'Stop'; ",
+        "$sig = Get-AuthenticodeSignature -LiteralPath $env:DARKSKULL_AUTH_FILE; ",
+        "$signer = if ($sig.SignerCertificate) { [string]$sig.SignerCertificate.Subject } else { '' }; ",
+        "[PSCustomObject]@{ Status = [string]$sig.Status; Signer = $signer; StatusMessage = [string]$sig.StatusMessage } | ConvertTo-Json -Compress"
+    );
+    let encoded = encode_utf16le_base64(ps);
+
+    let mut child = new_hidden_command(powershell)
+        .env("DARKSKULL_AUTH_FILE", file_path)
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-OutputFormat",
+            "Text",
+            "-EncodedCommand",
+            &encoded,
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("Failed spawning PowerShell Get-AuthenticodeSignature: {e}"))?;
+
+    let stdout_pipe = child
+        .stdout
+        .take()
+        .ok_or_else(|| "Failed capturing Get-AuthenticodeSignature stdout".to_string())?;
+    let stderr_pipe = child
+        .stderr
+        .take()
+        .ok_or_else(|| "Failed capturing Get-AuthenticodeSignature stderr".to_string())?;
+
+    let out_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let mut r = stdout_pipe;
+        let _ = std::io::Read::read_to_end(&mut r, &mut buf);
+        buf
+    });
+    let err_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let mut r = stderr_pipe;
+        let _ = std::io::Read::read_to_end(&mut r, &mut buf);
+        buf
+    });
+
+    let status = loop {
+        if cancel.load(Ordering::Relaxed) {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = out_handle.join();
+            let _ = err_handle.join();
+            return Err("Download cancelled by user.".to_string());
+        }
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => std::thread::sleep(Duration::from_millis(80)),
+            Err(e) => {
+                let _ = child.kill();
+                let _ = out_handle.join();
+                let _ = err_handle.join();
+                return Err(format!("Failed polling PowerShell Authenticode check: {e}"));
+            }
+        }
+    };
+
+    let stdout_bytes = out_handle.join().unwrap_or_default();
+    let stderr_bytes = err_handle.join().unwrap_or_default();
+    check_cancelled(cancel)?;
+
+    if !status.success() {
+        let stderr = String::from_utf8_lossy(&stderr_bytes);
+        return Err(format!(
+            "PowerShell Get-AuthenticodeSignature failed ({}): {}",
+            status,
+            stderr.trim()
+        ));
+    }
+
+    let stdout = String::from_utf8_lossy(&stdout_bytes);
+    parse_authenticode_json(&stdout)
+}
+
+fn download_rufus_portable(
+    curl: &Path,
+    powershell: &Path,
+    target_path: &Path,
+    display_name: &str,
+    tx: &Sender<JobEvent>,
+    cancel: &Arc<AtomicBool>,
+) -> Result<PathBuf, String> {
+    emit_log(
+        tx,
+        LogLevel::Info,
+        "Querying latest GitHub release for pbatard/rufus...",
+    );
+
+    let (download_url, expected_bytes, expected_sha, asset_name) =
+        match fetch_github_release(curl, "pbatard/rufus", cancel) {
+            Ok(release) => {
+                if let Some(asset) = select_rufus_portable_asset(&release.assets) {
+                    emit_log(
+                        tx,
+                        LogLevel::Info,
+                        format!(
+                            "Selected Rufus {} portable asset: {} ({})",
+                            release.tag_name,
+                            asset.name,
+                            format_bytes(asset.size)
+                        ),
+                    );
+                    (
+                        asset.download_url.clone(),
+                        Some(asset.size),
+                        asset.sha256.clone(),
+                        asset.name.clone(),
+                    )
+                } else {
+                    emit_log(
+                        tx,
+                        LogLevel::Warning,
+                        format!(
+                            "No ^rufus-.*p\\.exe$ asset found in pbatard/rufus {}; falling back to {RUFUS_FALLBACK_URL}",
+                            release.tag_name
+                        ),
+                    );
+                    (
+                        RUFUS_FALLBACK_URL.to_string(),
+                        None,
+                        None,
+                        "rufus-4.16p.exe".to_string(),
+                    )
+                }
+            }
+            Err(err) => {
+                check_cancelled(cancel)?;
+                emit_log(
+                    tx,
+                    LogLevel::Warning,
+                    format!(
+                        "Failed querying pbatard/rufus latest release ({err}); falling back to {RUFUS_FALLBACK_URL}"
+                    ),
+                );
+                (
+                    RUFUS_FALLBACK_URL.to_string(),
+                    None,
+                    None,
+                    "rufus-4.16p.exe".to_string(),
+                )
+            }
+        };
+
+    let temp_dir = make_temp_dir("rufus")?;
+    let staged_tmp = temp_dir.0.join(&asset_name);
+
+    download_file_with_curl(
+        curl,
+        DownloadRequest {
+            url: &download_url,
+            dest: &staged_tmp,
+            expected_bytes,
+            stage: display_name,
+            progress_base: 0.08,
+            progress_span: 0.72,
+        },
+        tx,
+        cancel,
+    )?;
+
+    check_cancelled(cancel)?;
+    if let Some(expected) = &expected_sha {
+        let actual_sha = sha256_file(&staged_tmp)?;
+        if !actual_sha.eq_ignore_ascii_case(expected) {
+            return Err(format!(
+                "SHA-256 mismatch for {asset_name}: expected {expected}, got {actual_sha}"
+            ));
+        }
+        emit_log(
+            tx,
+            LogLevel::Success,
+            format!("Rufus SHA-256 verified against GitHub digest: {actual_sha}"),
+        );
+    }
+
+    emit_log(
+        tx,
+        LogLevel::Step,
+        format!("Verifying Authenticode signature of {asset_name}..."),
+    );
+    emit_progress(tx, "Verifying Authenticode signature", 0.88);
+    let signer = verify_authenticode_valid(powershell, &staged_tmp, cancel)?;
+    emit_log(
+        tx,
+        LogLevel::Success,
+        format!("Rufus Authenticode signature valid: {signer}"),
+    );
+
+    move_file_replace(&staged_tmp, target_path)?;
+
+    let rufus_app_marker = target_path.with_file_name("rufus.app");
+    fs::write(&rufus_app_marker, b"").map_err(|e| {
+        format!(
+            "Failed creating rufus.app marker '{}': {e}",
+            rufus_app_marker.display()
+        )
+    })?;
+    emit_log(
+        tx,
+        LogLevel::Info,
+        format!(
+            "Created portable rufus.app marker at {}",
+            rufus_app_marker.display()
+        ),
+    );
+
+    Ok(target_path.to_path_buf())
+}
+
+pub(crate) fn encode_utf16le_base64(script: &str) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut bytes = Vec::with_capacity(script.len() * 2);
     for unit in script.encode_utf16() {
@@ -1337,6 +1643,7 @@ mod tests {
                 "winget_offline",
                 "defender_kit",
                 "wimlib",
+                "rufus_portable",
             ]
         );
 
@@ -1458,5 +1765,47 @@ mod tests {
         let cancel = Arc::new(AtomicBool::new(true));
         let err = download_asset(&cfg, "wimlib", &tx, &cancel).expect_err("should cancel");
         assert!(err.contains("cancelled"));
+    }
+
+    #[test]
+    fn test_rufus_portable_asset_selection_and_authenticode_parser() {
+        assert!(is_rufus_portable_asset_name("rufus-4.16p.exe"));
+        assert!(is_rufus_portable_asset_name("rufus-4.6p.exe"));
+        assert!(!is_rufus_portable_asset_name("rufus-4.16.exe"));
+        assert!(!is_rufus_portable_asset_name("rufus-4.16_arm64.exe"));
+        assert!(!is_rufus_portable_asset_name("rufus-4.16p.exe.sig"));
+
+        let assets = vec![
+            GithubAsset {
+                name: "rufus-4.16.exe".to_string(),
+                download_url: "https://example.test/rufus-4.16.exe".to_string(),
+                size: 100,
+                sha256: None,
+            },
+            GithubAsset {
+                name: "rufus-4.16_arm64.exe".to_string(),
+                download_url: "https://example.test/arm64.exe".to_string(),
+                size: 100,
+                sha256: None,
+            },
+            GithubAsset {
+                name: "rufus-4.16p.exe".to_string(),
+                download_url: "https://example.test/rufus-4.16p.exe".to_string(),
+                size: 200,
+                sha256: None,
+            },
+        ];
+        let picked = select_rufus_portable_asset(&assets).expect("portable asset");
+        assert_eq!(picked.name, "rufus-4.16p.exe");
+
+        let ok_json = r#"{"Status":"Valid","Signer":"CN=Akeo Consulting","StatusMessage":"Signature verified."}"#;
+        assert_eq!(
+            parse_authenticode_json(ok_json).expect("valid"),
+            "CN=Akeo Consulting"
+        );
+
+        let bad_json = r#"{"Status":"NotSigned","Signer":"","StatusMessage":"File is not signed."}"#;
+        let err = parse_authenticode_json(bad_json).expect_err("must fail unsigned");
+        assert!(err.contains("NotSigned"));
     }
 }

@@ -2,6 +2,7 @@ use crate::catalog::download_asset;
 use crate::config::{format_bytes, JobEvent, JobSummary, LogLevel, StudioConfig};
 use crate::oem_patcher::run_oem_fast_patch;
 use crate::preflight::{run_preflight, sha256_file};
+use crate::usb::{launch_rufus_with_iso, write_iso_to_usb_direct};
 use crate::wim_engine::{
     emit_log, emit_progress, rescue_dism_mounts, run_full_v34_build, wimlib_export_esd,
     wimlib_inject_dir,
@@ -36,6 +37,14 @@ pub enum StudioJob {
     RunPreflight {
         verify_hashes: bool,
     },
+    LaunchRufusWithIso {
+        iso_path: PathBuf,
+    },
+    FlashUsbDirect {
+        iso_path: PathBuf,
+        disk_number: u32,
+        confirmation: String,
+    },
 }
 
 pub struct JobHandle {
@@ -53,6 +62,10 @@ fn title_for_job(job: &StudioJob) -> String {
         StudioJob::WimExportEsd { .. } => "wimlib Export LZMS ESD".to_string(),
         StudioJob::DownloadCatalogAsset { asset_id } => format!("Download Asset: {asset_id}"),
         StudioJob::RunPreflight { .. } => "Preflight Validation".to_string(),
+        StudioJob::LaunchRufusWithIso { .. } => "Launch Rufus with ISO".to_string(),
+        StudioJob::FlashUsbDirect { disk_number, .. } => {
+            format!("Flash USB Direct (Disk {disk_number})")
+        }
     }
 }
 
@@ -249,6 +262,21 @@ pub fn spawn_job(cfg: StudioConfig, job: StudioJob) -> JobHandle {
                         }
                     }
                 }
+                StudioJob::LaunchRufusWithIso { iso_path } => {
+                    launch_rufus_with_iso(&cfg, &iso_path, &tx, &cancel_worker)
+                }
+                StudioJob::FlashUsbDirect {
+                    iso_path,
+                    disk_number,
+                    confirmation,
+                } => write_iso_to_usb_direct(
+                    &cfg,
+                    &iso_path,
+                    disk_number,
+                    &confirmation,
+                    &tx,
+                    &cancel_worker,
+                ),
             };
 
             let _ = tx.send(JobEvent::Finished(summary));

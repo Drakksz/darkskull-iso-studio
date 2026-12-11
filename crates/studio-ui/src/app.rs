@@ -10,26 +10,37 @@ use std::time::{Duration, Instant};
 use studio_core::catalog::{asset_status, known_assets, CatalogAsset};
 use studio_core::config::{
     format_bytes, make_log, requires_utf8_bom, write_text_strict, JobEvent, JobSummary, Language,
-    LogEntry, LogLevel, PayloadManifest, StudioConfig, ToolPaths, WimArchiveSummary,
+    LogEntry, LogLevel, PayloadManifest, StudioConfig, ToolPaths, UsbDriveInfo, WimArchiveSummary,
     RUFUS_8GB_LIMIT_BYTES,
 };
 use studio_core::generator::{editable_script_catalog, generate_all_to_staging};
 use studio_core::preflight::{load_manifest, CheckItem, PreflightReport};
 use studio_core::runner::{cancel_job, spawn_job, JobHandle, StudioJob};
+use studio_core::usb::list_usb_drives;
 use studio_core::wim_engine::inspect_wim_or_iso;
 
 const RUFUS_WARN_THRESHOLD_BYTES: u64 = 7_677_254_041; // 7.15 GiB
 const MAX_LOG_ENTRIES: usize = 5000;
+const BRAND_ICON_64_RGBA: &[u8] = include_bytes!("../assets/darkskull_64.rgba");
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum StudioTab {
     Dashboard,
+    UsbRufus,
     Tweaks,
     Payloads,
     WimEngine,
     ScriptEditor,
     Preflight,
     Console,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PathPickKind {
+    Folder,
+    Iso,
+    WimOrEsd,
+    SaveEsd,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -58,6 +69,7 @@ pub struct DarkSkullStudioApp {
     cfg: StudioConfig,
     tools: ToolPaths,
     active_tab: StudioTab,
+    brand_icon_tex: Option<egui::TextureHandle>,
 
     // Background job runner state
     active_job: Option<JobHandle>,
@@ -75,6 +87,16 @@ pub struct DarkSkullStudioApp {
     target_iso_buf: String,
     output_dir_buf: String,
     use_base_iso_for_fast_patch: bool,
+
+    // Pendrive / Rufus USB tab state
+    usb_drives: Vec<UsbDriveInfo>,
+    usb_scan_error: Option<String>,
+    usb_scan_rx: Option<Receiver<Result<Vec<UsbDriveInfo>, String>>>,
+    usb_scanned_once: bool,
+    selected_usb_disk: Option<u32>,
+    usb_iso_path_buf: String,
+    usb_iso_manual_override: bool,
+    usb_flash_confirm_buf: String,
 
     // Apps & Payloads
     manifest: Option<PayloadManifest>,
@@ -111,9 +133,24 @@ pub struct DarkSkullStudioApp {
 }
 
 impl DarkSkullStudioApp {
-    pub fn new(_cc: &eframe::CreationContext<'_>) -> Self {
+    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        Self::new_with_ctx(&cc.egui_ctx)
+    }
+
+    fn new_with_ctx(ctx: &egui::Context) -> Self {
         let cfg = StudioConfig::load_or_default();
         let tools = ToolPaths::discover(&cfg.work_root);
+
+        let brand_icon_tex = if BRAND_ICON_64_RGBA.len() == 64 * 64 * 4 {
+            let img = egui::ColorImage::from_rgba_unmultiplied([64, 64], BRAND_ICON_64_RGBA);
+            Some(ctx.load_texture(
+                "darkskull_brand_icon",
+                img,
+                egui::TextureOptions::LINEAR,
+            ))
+        } else {
+            None
+        };
 
         let work_root_buf = cfg.work_root.display().to_string();
         let source_iso_buf = cfg.source_iso.display().to_string();
@@ -141,22 +178,31 @@ impl DarkSkullStudioApp {
             cfg,
             tools,
             active_tab: StudioTab::Dashboard,
+            brand_icon_tex,
             active_job: None,
             job_started_at: None,
             job_stage: String::new(),
             job_progress: 0.0,
             logs: vec![make_log(
                 LogLevel::Info,
-                "DarkSkull ISO Studio v1.0 initialized (Windows 11 26H2 • Dark Skull v3.4).",
+                "DarkSkull ISO Studio v1.1 initialized (Windows 11 26H2 • Dark Skull v3.4).",
             )],
             auto_scroll_logs: true,
             last_summary: None,
             status_banner: None,
             work_root_buf,
             source_iso_buf,
-            target_iso_buf,
+            target_iso_buf: target_iso_buf.clone(),
             output_dir_buf,
             use_base_iso_for_fast_patch: false,
+            usb_drives: Vec::new(),
+            usb_scan_error: None,
+            usb_scan_rx: None,
+            usb_scanned_once: false,
+            selected_usb_disk: None,
+            usb_iso_path_buf: target_iso_buf,
+            usb_iso_manual_override: false,
+            usb_flash_confirm_buf: String::new(),
             manifest: None,
             manifest_error: None,
             catalog_assets: known_assets(),
@@ -205,6 +251,9 @@ impl DarkSkullStudioApp {
         self.cfg.source_iso = PathBuf::from(self.source_iso_buf.trim());
         self.cfg.target_iso = PathBuf::from(self.target_iso_buf.trim());
         self.cfg.output_dir = PathBuf::from(self.output_dir_buf.trim());
+        if !self.usb_iso_manual_override {
+            self.usb_iso_path_buf = self.target_iso_buf.trim().to_string();
+        }
     }
 
     fn refresh_workspace_data(&mut self) {
@@ -469,6 +518,79 @@ impl DarkSkullStudioApp {
                 }
             }
         }
+
+        // Poll async USB drive scanner channel
+        if let Some(rx) = &self.usb_scan_rx {
+            match rx.try_recv() {
+                Ok(Ok(drives)) => {
+                    let prev_still_safe = self.selected_usb_disk.is_some_and(|num| {
+                        drives.iter().any(|d| {
+                            d.disk_number == num
+                                && d.bus_type.eq_ignore_ascii_case("USB")
+                                && !d.is_system
+                                && !d.is_boot
+                                && d.meets_8gb_min
+                        })
+                    });
+                    if !prev_still_safe {
+                        self.selected_usb_disk = drives
+                            .iter()
+                            .find(|d| {
+                                d.bus_type.eq_ignore_ascii_case("USB")
+                                    && !d.is_system
+                                    && !d.is_boot
+                                    && d.meets_8gb_min
+                            })
+                            .map(|d| d.disk_number);
+                    }
+                    self.usb_drives = drives;
+                    self.usb_scan_error = None;
+                    self.usb_scan_rx = None;
+                }
+                Ok(Err(err)) => {
+                    self.usb_drives.clear();
+                    self.usb_scan_error = Some(err);
+                    self.selected_usb_disk = None;
+                    self.usb_scan_rx = None;
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.usb_scan_rx = None;
+                }
+            }
+        }
+    }
+
+    fn trigger_usb_scan(&mut self) {
+        if self.usb_scan_rx.is_some() {
+            return;
+        }
+        self.usb_scanned_once = true;
+        self.usb_scan_error = None;
+        let (tx, rx) = mpsc::channel();
+        self.usb_scan_rx = Some(rx);
+        if let Err(e) = std::thread::Builder::new()
+            .name("ds-usb-scan".to_string())
+            .spawn(move || {
+                let res = list_usb_drives();
+                let _ = tx.send(res);
+            })
+        {
+            self.usb_scan_rx = None;
+            self.usb_scan_error = Some(format!("Failed spawning USB scan thread: {e}"));
+        }
+    }
+
+    fn open_usb_tab(&mut self) {
+        self.active_tab = StudioTab::UsbRufus;
+        self.sync_cfg_paths_from_buffers();
+        if !self.usb_iso_manual_override || self.usb_iso_path_buf.trim().is_empty() {
+            self.usb_iso_manual_override = false;
+            self.usb_iso_path_buf = self.target_iso_buf.trim().to_string();
+        }
+        if !self.usb_scanned_once {
+            self.trigger_usb_scan();
+        }
     }
 
     fn trigger_inspect(&mut self) {
@@ -704,7 +826,7 @@ impl DarkSkullStudioApp {
     fn render_sidebar(&mut self, ctx: &egui::Context) {
         egui::SidePanel::left("darkskull_sidebar")
             .resizable(false)
-            .exact_width(220.0)
+            .exact_width(236.0)
             .frame(
                 Frame::new()
                     .fill(palette::BG_SIDEBAR)
@@ -712,22 +834,31 @@ impl DarkSkullStudioApp {
                     .inner_margin(Margin::symmetric(12, 14)),
             )
             .show(ctx, |ui| {
-                // Branding Header
-                Frame::new()
-                    .fill(palette::BG_SURFACE)
-                    .stroke(Stroke::new(1.0, palette::BORDER_WINE_GLOW))
-                    .corner_radius(CornerRadius::same(8))
-                    .inner_margin(Margin::same(11))
-                    .show(ui, |ui| {
+                // Branding Header with real embedded 64x64 DarkSkull emblem
+                theme::full_width_card(
+                    ui,
+                    Frame::new()
+                        .fill(palette::BG_SURFACE)
+                        .stroke(Stroke::new(1.0, palette::BORDER_WINE_GLOW))
+                        .corner_radius(CornerRadius::same(8))
+                        .inner_margin(Margin::same(11)),
+                    |ui| {
                         ui.horizontal(|ui| {
-                            let (dot_rect, _) =
-                                ui.allocate_exact_size(vec2(10.0, 28.0), egui::Sense::hover());
-                            if ui.is_rect_visible(dot_rect) {
-                                ui.painter().rect_filled(
-                                    dot_rect,
-                                    CornerRadius::same(3),
-                                    palette::ACCENT_WINE_BRIGHT,
+                            if let Some(tex) = &self.brand_icon_tex {
+                                ui.add(
+                                    egui::Image::new((tex.id(), vec2(38.0, 38.0)))
+                                        .corner_radius(CornerRadius::same(6)),
                                 );
+                            } else {
+                                let (dot_rect, _) =
+                                    ui.allocate_exact_size(vec2(10.0, 32.0), egui::Sense::hover());
+                                if ui.is_rect_visible(dot_rect) {
+                                    ui.painter().rect_filled(
+                                        dot_rect,
+                                        CornerRadius::same(3),
+                                        palette::ACCENT_WINE_BRIGHT,
+                                    );
+                                }
                             }
                             ui.vertical(|ui| {
                                 ui.spacing_mut().item_spacing.y = 1.0;
@@ -738,7 +869,7 @@ impl DarkSkullStudioApp {
                                         .strong(),
                                 );
                                 ui.label(
-                                    RichText::new("ISO STUDIO v1.0")
+                                    RichText::new("ISO STUDIO v1.1")
                                         .size(11.0)
                                         .color(palette::ACCENT_WINE_SOFT)
                                         .strong(),
@@ -746,14 +877,15 @@ impl DarkSkullStudioApp {
                             });
                         });
                         ui.add_space(6.0);
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
                             theme::status_pill(
                                 ui,
                                 &format!("26H2 • {}", self.cfg.edition_build),
                                 palette::ACCENT_VIOLET,
                             );
                         });
-                    });
+                    },
+                );
 
                 ui.add_space(10.0);
 
@@ -799,26 +931,36 @@ impl DarkSkullStudioApp {
                     Some(self.logs.len().to_string())
                 };
 
-                let nav_items: [(StudioTab, &str, Option<&str>); 7] = [
+                let nav_items: [(StudioTab, &str, Option<&str>, bool); 8] = [
                     (
                         StudioTab::Dashboard,
                         self.t("Dashboard & Patch", "Dashboard & Patch"),
                         Some("~45s"),
+                        false,
+                    ),
+                    (
+                        StudioTab::UsbRufus,
+                        self.t("Pendrive / Rufus USB", "USB Drive / Rufus"),
+                        Some("USB"),
+                        true,
                     ),
                     (
                         StudioTab::Tweaks,
                         self.t("Tweaks v3.4", "Tweaks v3.4"),
                         Some("27"),
+                        false,
                     ),
                     (
                         StudioTab::Payloads,
                         self.t("Apps & Payloads", "Apps & Payloads"),
                         manifest_tag.as_deref(),
+                        false,
                     ),
                     (
                         StudioTab::WimEngine,
                         self.t("WIM / ESD & Updates", "WIM / ESD & Updates"),
                         Some("wimlib"),
+                        false,
                     ),
                     (
                         StudioTab::ScriptEditor,
@@ -828,24 +970,43 @@ impl DarkSkullStudioApp {
                         } else {
                             Some("BOM")
                         },
+                        false,
                     ),
                     (
                         StudioTab::Preflight,
                         self.t("Preflight & Resgate", "Preflight & Rescue"),
                         None,
+                        false,
                     ),
                     (
                         StudioTab::Console,
                         self.t("Console & Logs", "Live Console"),
                         log_tag.as_deref(),
+                        false,
                     ),
                 ];
 
-                for (tab, label, tag) in nav_items {
-                    if theme::sidebar_nav_item(ui, label, tag, self.active_tab == tab).clicked() {
-                        self.active_tab = tab;
+                let mut switch_to_tab = None;
+                for (tab, label, tag, highlight_tag) in nav_items {
+                    if theme::sidebar_nav_item_accent(
+                        ui,
+                        label,
+                        tag,
+                        self.active_tab == tab,
+                        highlight_tag,
+                    )
+                    .clicked()
+                    {
+                        switch_to_tab = Some(tab);
                     }
                     ui.add_space(2.0);
+                }
+                if let Some(tab) = switch_to_tab {
+                    if tab == StudioTab::UsbRufus {
+                        self.open_usb_tab();
+                    } else {
+                        self.active_tab = tab;
+                    }
                 }
 
                 // Active Job Live Card inside Sidebar
@@ -858,28 +1019,36 @@ impl DarkSkullStudioApp {
                         .unwrap_or(0.0);
                     let mut open_console = false;
                     let mut cancel_requested = false;
-                    Frame::new()
-                        .fill(palette::BG_SELECTED)
-                        .stroke(Stroke::new(1.0, palette::ACCENT_WINE_BRIGHT))
-                        .corner_radius(CornerRadius::same(8))
-                        .inner_margin(Margin::same(10))
-                        .show(ui, |ui| {
+                    theme::full_width_card(
+                        ui,
+                        Frame::new()
+                            .fill(palette::BG_SELECTED)
+                            .stroke(Stroke::new(1.0, palette::ACCENT_WINE_BRIGHT))
+                            .corner_radius(CornerRadius::same(8))
+                            .inner_margin(Margin::same(10)),
+                        |ui| {
                             ui.label(
                                 RichText::new(tr(lang, "JOB ATIVO", "ACTIVE JOB"))
                                     .size(10.0)
                                     .color(palette::ACCENT_WINE_SOFT)
                                     .strong(),
                             );
-                            ui.label(
-                                RichText::new(&job_title)
-                                    .size(12.0)
-                                    .color(palette::TEXT_PRIMARY)
-                                    .strong(),
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(&job_title)
+                                        .size(12.0)
+                                        .color(palette::TEXT_PRIMARY)
+                                        .strong(),
+                                )
+                                .wrap(),
                             );
-                            ui.label(
-                                RichText::new(format!("{} • {:.0}s", self.job_stage, elapsed))
-                                    .size(11.0)
-                                    .color(palette::TEXT_SECONDARY),
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(format!("{} • {:.0}s", self.job_stage, elapsed))
+                                        .size(11.0)
+                                        .color(palette::TEXT_SECONDARY),
+                                )
+                                .wrap(),
                             );
                             ui.add_space(4.0);
                             theme::progress_bar(
@@ -899,7 +1068,8 @@ impl DarkSkullStudioApp {
                                     cancel_requested = true;
                                 }
                             });
-                        });
+                        },
+                    );
                     if open_console {
                         self.active_tab = StudioTab::Console;
                     }
@@ -913,12 +1083,14 @@ impl DarkSkullStudioApp {
                 // Push Language Switcher to bottom footer
                 ui.with_layout(Layout::bottom_up(Align::LEFT), |ui| {
                     ui.add_space(2.0);
-                    Frame::new()
-                        .fill(palette::BG_SURFACE)
-                        .stroke(Stroke::new(1.0, palette::BORDER_SUBTLE))
-                        .corner_radius(CornerRadius::same(8))
-                        .inner_margin(Margin::same(8))
-                        .show(ui, |ui| {
+                    theme::full_width_card(
+                        ui,
+                        Frame::new()
+                            .fill(palette::BG_SURFACE)
+                            .stroke(Stroke::new(1.0, palette::BORDER_SUBTLE))
+                            .corner_radius(CornerRadius::same(8))
+                            .inner_margin(Margin::same(8)),
+                        |ui| {
                             ui.label(
                                 RichText::new(self.t("IDIOMA / LANGUAGE", "LANGUAGE / IDIOMA"))
                                     .size(10.0)
@@ -953,7 +1125,8 @@ impl DarkSkullStudioApp {
                                     }
                                 }
                             });
-                        });
+                        },
+                    );
                 });
             });
     }
@@ -968,6 +1141,16 @@ impl DarkSkullStudioApp {
                 self.t(
                     "Injeta scripts, XML, manifest e ferramentas direto na ISO sem recompactar install.esd.",
                     "Injects scripts, XML, manifest and tools directly into the ISO without recompressing install.esd.",
+                ),
+            ),
+            StudioTab::UsbRufus => (
+                self.t(
+                    "Pendrive Bootável & Rufus Automático (USB)",
+                    "Bootable USB & Automatic Rufus",
+                ),
+                self.t(
+                    "Baixe o Rufus oficial automaticamente, abra com a ISO selecionada em 1 clique ou grave direto em UEFI (FAT32 + NTFS).",
+                    "Auto-download official Rufus, launch with your ISO in 1 click, or flash directly with native UEFI (FAT32 + NTFS).",
                 ),
             ),
             StudioTab::Tweaks => (
@@ -1032,26 +1215,40 @@ impl DarkSkullStudioApp {
             ),
         };
 
-        theme::toolbar_frame().show(ui, |ui| {
+        theme::full_width_card(ui, theme::toolbar_frame(), |ui| {
+            let right_reserve = if self.active_job.is_some() { 196.0 } else { 104.0 };
+            let left_w = (ui.available_width() - right_reserve - 12.0).max(240.0);
+
             ui.horizontal(|ui| {
-                ui.vertical(|ui| {
-                    ui.spacing_mut().item_spacing.y = 1.0;
-                    ui.label(
-                        RichText::new(title)
-                            .size(16.5)
-                            .color(palette::TEXT_PRIMARY)
-                            .strong(),
-                    );
-                    ui.label(
-                        RichText::new(subtitle)
-                            .size(11.5)
-                            .color(palette::TEXT_SECONDARY),
-                    );
-                });
+                ui.allocate_ui_with_layout(
+                    vec2(left_w, 0.0),
+                    Layout::top_down(Align::LEFT),
+                    |ui| {
+                        ui.spacing_mut().item_spacing.y = 2.0;
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(title)
+                                    .size(20.0)
+                                    .color(palette::TEXT_PRIMARY)
+                                    .strong(),
+                            )
+                            .wrap(),
+                        );
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(subtitle)
+                                    .size(11.5)
+                                    .color(palette::TEXT_SECONDARY),
+                            )
+                            .wrap(),
+                        );
+                    },
+                );
 
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if let Some(handle) = &self.active_job {
-                        if theme::danger_button(ui, self.t("Cancelar Job", "Cancel Job")).clicked() {
+                        if theme::danger_button(ui, self.t("Cancelar Job", "Cancel Job")).clicked()
+                        {
                             cancel_job(handle);
                         }
                         theme::status_pill(
@@ -1076,19 +1273,20 @@ impl DarkSkullStudioApp {
                 } else {
                     palette::DANGER_BRIGHT
                 };
-                Frame::new()
-                    .fill(Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 20))
-                    .stroke(Stroke::new(
-                        1.0,
-                        Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 90),
-                    ))
-                    .corner_radius(CornerRadius::same(6))
-                    .inner_margin(Margin::symmetric(10, 5))
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new(msg).size(12.0).color(col));
-                        });
-                    });
+                theme::full_width_card(
+                    ui,
+                    Frame::new()
+                        .fill(Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 20))
+                        .stroke(Stroke::new(
+                            1.0,
+                            Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 90),
+                        ))
+                        .corner_radius(CornerRadius::same(6))
+                        .inner_margin(Margin::symmetric(10, 6)),
+                    |ui| {
+                        ui.add(egui::Label::new(RichText::new(msg).size(12.0).color(col)).wrap());
+                    },
+                );
             }
         });
     }
@@ -1101,7 +1299,7 @@ impl DarkSkullStudioApp {
         let lang = self.lang();
 
         // Hero Fast Patch CTA + Rufus 8 GB Meter
-        theme::hero_card_frame().show(ui, |ui| {
+        theme::full_width_card(ui, theme::hero_card_frame(), |ui| {
             theme::section_header(
                 ui,
                 tr(
@@ -1120,18 +1318,17 @@ impl DarkSkullStudioApp {
             self.render_rufus_capacity_meter(ui);
             ui.add_space(10.0);
 
-            ui.horizontal_wrapped(|ui| {
-                ui.checkbox(
-                    &mut self.use_base_iso_for_fast_patch,
-                    tr(
-                        lang,
-                        "Forçar patch a partir da Base ISO (ignora Target ISO existente)",
-                        "Force patch from Base ISO (ignore existing Target ISO)",
-                    ),
-                );
-            });
+            ui.checkbox(
+                &mut self.use_base_iso_for_fast_patch,
+                tr(
+                    lang,
+                    "Forçar patch a partir da Base ISO (ignora Target ISO existente)",
+                    "Force patch from Base ISO (ignore existing Target ISO)",
+                ),
+            );
 
-            ui.add_space(6.0);
+            ui.add_space(8.0);
+            let mut open_usb_requested = false;
             ui.horizontal_wrapped(|ui| {
                 ui.add_enabled_ui(!busy, |ui| {
                     if theme::accent_button(
@@ -1145,7 +1342,19 @@ impl DarkSkullStudioApp {
                     {
                         self.launch_fast_patch();
                     }
-                    if theme::violet_button(
+                });
+
+                if theme::violet_button(
+                    ui,
+                    self.t("Gravar no Pendrive (Rufus)", "Flash to USB (Rufus)"),
+                )
+                .clicked()
+                {
+                    open_usb_requested = true;
+                }
+
+                ui.add_enabled_ui(!busy, |ui| {
+                    if theme::secondary_button(
                         ui,
                         self.t(
                             "Sincronizar Configs no Staging",
@@ -1168,7 +1377,9 @@ impl DarkSkullStudioApp {
                         self.sync_cfg_paths_from_buffers();
                         self.cfg.features.enforce_mantidos();
                         if let Err(e) = self.cfg.save() {
-                            self.report_ui_error(format!("Failed saving config before Full Build: {e}"));
+                            self.report_ui_error(format!(
+                                "Failed saving config before Full Build: {e}"
+                            ));
                         } else {
                             self.start_job(StudioJob::FullV34Build, true);
                         }
@@ -1188,12 +1399,16 @@ impl DarkSkullStudioApp {
                     self.save_config_now();
                 }
             });
+
+            if open_usb_requested {
+                self.open_usb_tab();
+            }
         });
 
-        ui.add_space(10.0);
+        ui.add_space(12.0);
 
-        // Paths Card
-        theme::card_frame().show(ui, |ui| {
+        // Paths Card (100% full width, responsive path_picker_row with ZERO C:\Us clipping)
+        theme::full_width_card(ui, theme::card_frame(), |ui| {
             theme::section_header(
                 ui,
                 self.t(
@@ -1207,67 +1422,62 @@ impl DarkSkullStudioApp {
             );
 
             let mut changed = false;
+            let browse_lbl = tr(lang, "Selecionar", "Browse");
+            let label_w = 104.0;
 
-            egui::Grid::new("dashboard_paths_grid")
-                .num_columns(3)
-                .spacing([8.0, 8.0])
-                .show(ui, |ui| {
-                    let browse_lbl = tr(lang, "Selecionar", "Browse");
-                    changed |= path_picker_row(
-                        ui,
-                        "Work Root",
-                        &mut self.work_root_buf,
-                        true,
-                        browse_lbl,
-                    );
-                    ui.end_row();
-
-                    changed |= path_picker_row(
-                        ui,
-                        tr(lang, "Base ISO", "Base ISO"),
-                        &mut self.source_iso_buf,
-                        false,
-                        browse_lbl,
-                    );
-                    ui.end_row();
-
-                    changed |= path_picker_row(
-                        ui,
-                        tr(lang, "Target ISO", "Target ISO"),
-                        &mut self.target_iso_buf,
-                        false,
-                        browse_lbl,
-                    );
-                    ui.end_row();
-
-                    changed |= path_picker_row(
-                        ui,
-                        "Output Dir",
-                        &mut self.output_dir_buf,
-                        true,
-                        browse_lbl,
-                    );
-                    ui.end_row();
-                });
+            changed |= pick_path_row(
+                ui,
+                "Work Root",
+                label_w,
+                &mut self.work_root_buf,
+                PathPickKind::Folder,
+                browse_lbl,
+            );
+            changed |= pick_path_row(
+                ui,
+                tr(lang, "Base ISO", "Base ISO"),
+                label_w,
+                &mut self.source_iso_buf,
+                PathPickKind::Iso,
+                browse_lbl,
+            );
+            changed |= pick_path_row(
+                ui,
+                tr(lang, "Target ISO", "Target ISO"),
+                label_w,
+                &mut self.target_iso_buf,
+                PathPickKind::Iso,
+                browse_lbl,
+            );
+            changed |= pick_path_row(
+                ui,
+                "Output Dir",
+                label_w,
+                &mut self.output_dir_buf,
+                PathPickKind::Folder,
+                browse_lbl,
+            );
 
             if changed {
                 self.refresh_workspace_data();
             }
         });
 
-        ui.add_space(10.0);
+        ui.add_space(12.0);
 
-        // Toolchain Detection Card
-        theme::card_frame().show(ui, |ui| {
+        // Toolchain Detection Card (100% full width + Rufus pill)
+        theme::full_width_card(ui, theme::card_frame(), |ui| {
             theme::section_header(
                 ui,
                 self.t("Toolchain Detectado", "Detected Deployment Toolchain"),
                 Some(self.t(
-                    "Ferramentas Windows ADK, DISM, wimlib-imagex e ViVeTool descobertas automaticamente.",
-                    "Windows ADK, DISM, wimlib-imagex and ViVeTool discovered automatically.",
+                    "Ferramentas Windows ADK, DISM, wimlib-imagex, ViVeTool e Rufus descobertas automaticamente.",
+                    "Windows ADK, DISM, wimlib-imagex, ViVeTool and Rufus discovered automatically.",
                 )),
             );
 
+            let mut go_payloads = false;
+            let mut go_usb = false;
             ui.horizontal_wrapped(|ui| {
                 let dism_ok = self.tools.dism.is_file();
                 theme::status_pill(
@@ -1325,6 +1535,21 @@ impl DarkSkullStudioApp {
                     },
                 );
 
+                let rufus_ok = self.tools.rufus.as_ref().is_some_and(|p| p.is_file());
+                theme::status_pill(
+                    ui,
+                    if rufus_ok {
+                        "Rufus: OK"
+                    } else {
+                        tr(lang, "Rufus: Auto-Download", "Rufus: Auto-Download")
+                    },
+                    if rufus_ok {
+                        palette::SUCCESS
+                    } else {
+                        palette::ACCENT_VIOLET
+                    },
+                );
+
                 if !wimlib_ok
                     && theme::secondary_button(
                         ui,
@@ -1332,52 +1557,107 @@ impl DarkSkullStudioApp {
                     )
                     .clicked()
                 {
-                    self.active_tab = StudioTab::Payloads;
+                    go_payloads = true;
+                }
+
+                if theme::secondary_button(
+                    ui,
+                    self.t("Abrir Pendrive / Rufus", "Open USB / Rufus"),
+                )
+                .clicked()
+                {
+                    go_usb = true;
                 }
             });
 
-            ui.add_space(6.0);
-            egui::Grid::new("tool_paths_details")
-                .num_columns(2)
-                .spacing([12.0, 4.0])
-                .show(ui, |ui| {
-                    let rows = [
-                        ("DISM", self.tools.dism.display().to_string()),
-                        (
-                            "oscdimg.exe",
-                            self.tools
-                                .oscdimg
-                                .as_ref()
-                                .map(|p| p.display().to_string())
-                                .unwrap_or_else(|| "Not found (install Windows ADK or place oscdimg.exe in work_root)".to_string()),
-                        ),
-                        (
-                            "wimlib-imagex",
-                            self.tools
-                                .wimlib
-                                .as_ref()
-                                .map(|p| p.display().to_string())
-                                .unwrap_or_else(|| "Not found (available via Apps & Payloads catalog)".to_string()),
-                        ),
-                        (
-                            "ViVeTool",
-                            self.tools
-                                .vivetool
-                                .as_ref()
-                                .map(|p| p.display().to_string())
-                                .unwrap_or_else(|| "Not found under ProgramData\\DarkSkull\\Tools\\ViVeTool".to_string()),
-                        ),
-                    ];
-                    for (name, path) in rows {
-                        ui.label(RichText::new(name).size(12.0).color(palette::TEXT_SECONDARY).strong());
-                        ui.label(RichText::new(path).size(11.5).monospace().color(palette::TEXT_MUTED));
-                        ui.end_row();
-                    }
+            if go_payloads {
+                self.active_tab = StudioTab::Payloads;
+            }
+            if go_usb {
+                self.open_usb_tab();
+            }
+
+            ui.add_space(8.0);
+            let rows = [
+                ("DISM", self.tools.dism.display().to_string()),
+                (
+                    "oscdimg.exe",
+                    self.tools
+                        .oscdimg
+                        .as_ref()
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_else(|| {
+                            tr(
+                                lang,
+                                "Não encontrado (instale o Windows ADK ou coloque oscdimg.exe no Work Root)",
+                                "Not found (install Windows ADK or place oscdimg.exe in work_root)",
+                            )
+                            .to_string()
+                        }),
+                ),
+                (
+                    "wimlib-imagex",
+                    self.tools
+                        .wimlib
+                        .as_ref()
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_else(|| {
+                            tr(
+                                lang,
+                                "Não encontrado (disponível via catálogo Apps & Payloads)",
+                                "Not found (available via Apps & Payloads catalog)",
+                            )
+                            .to_string()
+                        }),
+                ),
+                (
+                    "ViVeTool",
+                    self.tools
+                        .vivetool
+                        .as_ref()
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_else(|| {
+                            tr(
+                                lang,
+                                "Não encontrado em ProgramData\\DarkSkull\\Tools\\ViVeTool",
+                                "Not found under ProgramData\\DarkSkull\\Tools\\ViVeTool",
+                            )
+                            .to_string()
+                        }),
+                ),
+                (
+                    "Rufus",
+                    self.tools
+                        .rufus
+                        .as_ref()
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_else(|| {
+                            tr(
+                                lang,
+                                "Auto-download oficial disponível na aba Pendrive / Rufus USB (~1.9 MB)",
+                                "Official auto-download ready in the USB Drive / Rufus tab (~1.9 MB)",
+                            )
+                            .to_string()
+                        }),
+                ),
+            ];
+            for (name, path) in rows {
+                theme::labeled_control_row(ui, name, 118.0, |ui| {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(path)
+                                .size(11.5)
+                                .monospace()
+                                .color(palette::TEXT_MUTED),
+                        )
+                        .wrap(),
+                    );
                 });
+            }
         });
 
         if let Some(summary) = &self.last_summary {
-            ui.add_space(10.0);
+            ui.add_space(12.0);
             self.render_job_summary_banner(ui, summary);
         }
     }
@@ -1391,13 +1671,15 @@ impl DarkSkullStudioApp {
             None => (base_bytes, false),
         };
 
-        Frame::new()
-            .fill(palette::BG_INPUT)
-            .stroke(Stroke::new(1.0, palette::BORDER_SUBTLE))
-            .corner_radius(CornerRadius::same(8))
-            .inner_margin(Margin::same(10))
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
+        theme::full_width_card(
+            ui,
+            Frame::new()
+                .fill(palette::BG_INPUT)
+                .stroke(Stroke::new(1.0, palette::BORDER_SUBTLE))
+                .corner_radius(CornerRadius::same(8))
+                .inner_margin(Margin::same(12)),
+            |ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.label(
                         RichText::new(if is_target {
                             self.t("Target ISO (Rufus 8 GB USB)", "Target ISO (Rufus 8 GB USB)")
@@ -1495,17 +1777,712 @@ impl DarkSkullStudioApp {
                     ),
                 };
                 theme::progress_bar(ui, frac, bar_col, Some(&caption));
-            });
+            },
+        );
     }
 
     // -------------------------------------------------------------------------
-    // Tab 2: Tweaks & Dark Skull v3.4 (All 27 FeatureToggles)
+    // Tab 2: Pendrive / Rufus USB (Auto-Rufus + Direct UEFI Flasher)
+    // -------------------------------------------------------------------------
+    fn render_usb_rufus_tab(&mut self, ui: &mut Ui) {
+        if !self.usb_scanned_once && self.usb_scan_rx.is_none() {
+            self.trigger_usb_scan();
+        }
+
+        let busy = self.active_job.is_some();
+        let scanning = self.usb_scan_rx.is_some();
+        let lang = self.lang();
+        let browse_lbl = tr(lang, "Selecionar", "Browse");
+
+        // Section A — Live USB Drive Detection
+        theme::full_width_card(ui, theme::card_frame(), |ui| {
+            let mut refresh_clicked = false;
+            ui.horizontal(|ui| {
+                let left_w = (ui.available_width() - 220.0).max(200.0);
+                ui.allocate_ui_with_layout(
+                    vec2(left_w, 0.0),
+                    Layout::top_down(Align::LEFT),
+                    |ui| {
+                        theme::section_header(
+                            ui,
+                            tr(
+                                lang,
+                                "1. Pendrives USB Conectados (Detecção em Tempo Real)",
+                                "1. Connected USB Flash Drives (Live Detection)",
+                            ),
+                            Some(tr(
+                                lang,
+                                "Detecta automaticamente discos USB >= 8 GB e bloqueia discos do sistema/boot contra formatação acidental.",
+                                "Automatically detects >= 8 GB USB drives and locks system/boot disks against accidental formatting.",
+                            )),
+                        );
+                    },
+                );
+
+                ui.with_layout(Layout::right_to_left(Align::TOP), |ui| {
+                    ui.add_enabled_ui(!scanning, |ui| {
+                        let btn_lbl = if scanning {
+                            tr(lang, "Escaneando…", "Scanning…")
+                        } else {
+                            tr(lang, "Atualizar Pendrives", "Refresh USB Drives")
+                        };
+                        if theme::secondary_button(ui, btn_lbl).clicked() {
+                            refresh_clicked = true;
+                        }
+                    });
+                });
+            });
+
+            if refresh_clicked {
+                self.trigger_usb_scan();
+            }
+
+            ui.horizontal_wrapped(|ui| {
+                if scanning {
+                    theme::status_pill(
+                        ui,
+                        tr(lang, "Consultando dispositivos USB…", "Querying USB devices…"),
+                        palette::ACCENT_VIOLET,
+                    );
+                } else {
+                    let safe_count = self
+                        .usb_drives
+                        .iter()
+                        .filter(|d| !d.is_system && !d.is_boot && d.meets_8gb_min)
+                        .count();
+                    theme::status_pill(
+                        ui,
+                        &format!(
+                            "{} {} • {} {}",
+                            self.usb_drives.len(),
+                            tr(lang, "detectado(s)", "detected"),
+                            safe_count,
+                            tr(lang, "pronto(s) >= 8 GB", "ready >= 8 GB")
+                        ),
+                        if safe_count > 0 {
+                            palette::SUCCESS
+                        } else {
+                            palette::TEXT_MUTED
+                        },
+                    );
+                }
+            });
+
+            if let Some(err) = &self.usb_scan_error {
+                ui.add_space(6.0);
+                theme::full_width_card(
+                    ui,
+                    Frame::new()
+                        .fill(Color32::from_rgba_unmultiplied(220, 30, 75, 22))
+                        .stroke(Stroke::new(1.0, palette::DANGER_BRIGHT))
+                        .corner_radius(CornerRadius::same(6))
+                        .inner_margin(Margin::same(10)),
+                    |ui| {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(err).size(12.0).color(palette::DANGER_BRIGHT),
+                            )
+                            .wrap(),
+                        );
+                    },
+                );
+            }
+
+            ui.add_space(6.0);
+            if self.usb_drives.is_empty() {
+                if !scanning {
+                    theme::full_width_card(
+                        ui,
+                        Frame::new()
+                            .fill(palette::BG_INPUT)
+                            .stroke(Stroke::new(1.0, palette::BORDER_SUBTLE))
+                            .corner_radius(CornerRadius::same(8))
+                            .inner_margin(Margin::same(14)),
+                        |ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(tr(
+                                        lang,
+                                        "Conecte um pendrive de pelo menos 8 GB e clique em Atualizar.",
+                                        "Connect a USB flash drive of at least 8 GB and click Refresh.",
+                                    ))
+                                    .size(12.5)
+                                    .color(palette::TEXT_SECONDARY),
+                                )
+                                .wrap(),
+                            );
+                        },
+                    );
+                }
+            } else {
+                let mut picked_disk = None;
+                for drive in &self.usb_drives {
+                    let is_locked = drive.is_system || drive.is_boot;
+                    let is_eligible = !is_locked && drive.meets_8gb_min;
+                    let is_selected = self.selected_usb_disk == Some(drive.disk_number);
+
+                    let row_bg = if is_selected {
+                        palette::BG_SELECTED
+                    } else {
+                        palette::BG_ELEVATED
+                    };
+                    let row_border = if is_selected {
+                        palette::ACCENT_WINE_BRIGHT
+                    } else if is_locked {
+                        palette::BORDER_SUBTLE
+                    } else {
+                        palette::BORDER_STRONG
+                    };
+
+                    let letters = if drive.drive_letters.is_empty() {
+                        tr(lang, "Sem letra", "No letter").to_string()
+                    } else {
+                        drive.drive_letters.join(", ")
+                    };
+
+                    let resp = Frame::new()
+                        .fill(row_bg)
+                        .stroke(Stroke::new(1.0, row_border))
+                        .corner_radius(CornerRadius::same(8))
+                        .inner_margin(Margin::symmetric(12, 9))
+                        .show(ui, |ui| {
+                            ui.set_min_width(ui.available_width().max(0.0));
+                            let row_w = ui.available_width();
+                            let pills_reserve = 250.0;
+                            let left_w = (row_w - pills_reserve - 8.0).max(200.0);
+                            ui.horizontal(|ui| {
+                                ui.allocate_ui_with_layout(
+                                    vec2(left_w, 0.0),
+                                    Layout::left_to_right(Align::Center),
+                                    |ui| {
+                                        ui.add_enabled_ui(is_eligible, |ui| {
+                                            if ui.radio(is_selected, "").clicked() && is_eligible {
+                                                picked_disk = Some(drive.disk_number);
+                                            }
+                                        });
+
+                                        ui.vertical(|ui| {
+                                            ui.spacing_mut().item_spacing.y = 2.0;
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(format!(
+                                                        "Disk #{} — {}",
+                                                        drive.disk_number, drive.friendly_name
+                                                    ))
+                                                    .size(13.0)
+                                                    .color(if is_locked {
+                                                        palette::TEXT_MUTED
+                                                    } else {
+                                                        palette::TEXT_PRIMARY
+                                                    })
+                                                    .strong(),
+                                                )
+                                                .wrap(),
+                                            );
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(format!(
+                                                        "{}: {}  •  {}: {}  •  {}: {}",
+                                                        tr(lang, "Unidades", "Letters"),
+                                                        letters,
+                                                        tr(lang, "Barramento", "Bus"),
+                                                        drive.bus_type,
+                                                        tr(lang, "Tabela", "Partition"),
+                                                        drive.partition_style,
+                                                    ))
+                                                    .size(11.5)
+                                                    .monospace()
+                                                    .color(palette::TEXT_SECONDARY),
+                                                )
+                                                .wrap(),
+                                            );
+                                        });
+                                    },
+                                );
+
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if is_locked {
+                                        theme::status_pill(
+                                            ui,
+                                            tr(lang, "SISTEMA (BLOQUEADO)", "SYSTEM (LOCKED)"),
+                                            palette::DANGER_BRIGHT,
+                                        );
+                                    } else if drive.meets_8gb_min {
+                                        theme::status_pill(
+                                            ui,
+                                            tr(lang, "OK >= 8 GB", "OK >= 8 GB"),
+                                            palette::SUCCESS,
+                                        );
+                                    } else {
+                                        theme::status_pill(
+                                            ui,
+                                            "< 8 GB",
+                                            palette::DANGER_BRIGHT,
+                                        );
+                                    }
+                                    theme::status_pill(
+                                        ui,
+                                        &format_bytes(drive.size_bytes),
+                                        palette::ACCENT_VIOLET,
+                                    );
+                                });
+                            });
+                        })
+                        .response;
+
+                    if is_eligible
+                        && resp
+                            .interact(egui::Sense::click())
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .clicked()
+                    {
+                        picked_disk = Some(drive.disk_number);
+                    }
+                    ui.add_space(6.0);
+                }
+
+                if let Some(num) = picked_disk {
+                    self.selected_usb_disk = Some(num);
+                }
+            }
+        });
+
+        ui.add_space(12.0);
+
+        // Prepare ISO path status shared across Method 1 & Method 2
+        let iso_path_clean = PathBuf::from(self.usb_iso_path_buf.trim());
+        let iso_bytes = iso_file_size(&iso_path_clean);
+        let iso_exists = iso_bytes.is_some();
+
+        // Section B — Method 1 (Recommended): Automatic Official Rufus Portable
+        theme::full_width_card(ui, theme::hero_card_frame(), |ui| {
+            let rufus_ready = self.tools.rufus.as_ref().is_some_and(|p| p.is_file());
+            theme::section_header(
+                ui,
+                tr(
+                    lang,
+                    "2. Método 1 (Recomendado): Gravar com Rufus Oficial Automático (1 Clique)",
+                    "2. Method 1 (Recommended): Flash with Official Auto-Rufus (1 Click)",
+                ),
+                Some(tr(
+                    lang,
+                    "Baixa o Rufus Portable oficial assinado (GitHub pbatard/rufus) se ainda não estiver presente e já abre com a ISO carregada.",
+                    "Automatically downloads signed official Rufus Portable (GitHub pbatard/rufus) if missing and opens it with your ISO pre-selected.",
+                )),
+            );
+
+            ui.horizontal_wrapped(|ui| {
+                if rufus_ready {
+                    theme::status_pill(
+                        ui,
+                        tr(lang, "Rufus Portable Pronto", "Rufus Portable Ready"),
+                        palette::SUCCESS,
+                    );
+                } else {
+                    theme::status_pill(
+                        ui,
+                        tr(
+                            lang,
+                            "Auto-Download Oficial (~1.9 MB)",
+                            "Official Auto-Download (~1.9 MB)",
+                        ),
+                        palette::ACCENT_VIOLET,
+                    );
+                }
+
+                if let Some(rufus_path) = &self.tools.rufus {
+                    if rufus_path.is_file() {
+                        ui.label(
+                            RichText::new(rufus_path.display().to_string())
+                                .size(11.5)
+                                .monospace()
+                                .color(palette::TEXT_MUTED),
+                        );
+                    }
+                }
+            });
+
+            ui.add_space(8.0);
+            if pick_path_row(
+                ui,
+                tr(lang, "ISO p/ Gravar", "ISO to Flash"),
+                104.0,
+                &mut self.usb_iso_path_buf,
+                PathPickKind::Iso,
+                browse_lbl,
+            ) {
+                self.usb_iso_manual_override =
+                    self.usb_iso_path_buf.trim() != self.target_iso_buf.trim();
+            }
+
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                match iso_bytes {
+                    Some(bytes) => {
+                        let fits = bytes < RUFUS_8GB_LIMIT_BYTES;
+                        theme::status_pill(
+                            ui,
+                            &format!(
+                                "Fits8GbUsbRufus: {} ({})",
+                                if fits { "OK < 7.30 GiB" } else { ">= 7.30 GiB" },
+                                format_bytes(bytes)
+                            ),
+                            if fits {
+                                palette::SUCCESS
+                            } else {
+                                palette::DANGER_BRIGHT
+                            },
+                        );
+                    }
+                    None => {
+                        theme::status_pill(
+                            ui,
+                            tr(
+                                lang,
+                                "ISO não encontrada — gere via Fast Patch ou selecione outro arquivo",
+                                "ISO not found — run Fast Patch or browse another .iso file",
+                            ),
+                            palette::WARNING,
+                        );
+                    }
+                }
+
+                if self.usb_iso_manual_override
+                    && theme::secondary_button(
+                        ui,
+                        tr(lang, "Usar Target ISO", "Use Target ISO"),
+                    )
+                    .clicked()
+                {
+                    self.usb_iso_manual_override = false;
+                    self.usb_iso_path_buf = self.target_iso_buf.trim().to_string();
+                }
+            });
+
+            ui.add_space(8.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.add_enabled_ui(!busy && iso_exists, |ui| {
+                    if theme::accent_button(
+                        ui,
+                        tr(
+                            lang,
+                            "Baixar & Abrir Rufus com esta ISO",
+                            "Download & Launch Rufus with ISO",
+                        ),
+                    )
+                    .clicked()
+                    {
+                        self.start_job(
+                            StudioJob::LaunchRufusWithIso {
+                                iso_path: iso_path_clean.clone(),
+                            },
+                            false,
+                        );
+                    }
+                });
+
+                if theme::secondary_button(
+                    ui,
+                    tr(lang, "Copiar Caminho da ISO", "Copy ISO Path"),
+                )
+                .clicked()
+                {
+                    let copied = self.usb_iso_path_buf.trim().to_string();
+                    ui.ctx().copy_text(copied.clone());
+                    self.status_banner = Some((
+                        true,
+                        format!(
+                            "{}: {copied}",
+                            tr(
+                                lang,
+                                "Caminho da ISO copiado para a área de transferência",
+                                "Copied ISO path to clipboard",
+                            )
+                        ),
+                    ));
+                }
+
+                ui.add_enabled_ui(!busy, |ui| {
+                    if theme::violet_button(
+                        ui,
+                        tr(lang, "Atualizar Rufus Portable", "Update Rufus Portable"),
+                    )
+                    .clicked()
+                    {
+                        self.start_job(
+                            StudioJob::DownloadCatalogAsset {
+                                asset_id: "rufus_portable".to_string(),
+                            },
+                            false,
+                        );
+                    }
+                });
+            });
+
+            ui.add_space(12.0);
+            theme::full_width_card(
+                ui,
+                Frame::new()
+                    .fill(palette::BG_INPUT)
+                    .stroke(Stroke::new(1.0, palette::BORDER_SUBTLE))
+                    .corner_radius(CornerRadius::same(8))
+                    .inner_margin(Margin::same(14)),
+                |ui| {
+                    ui.label(
+                        RichText::new(tr(
+                            lang,
+                            "Guia Rápido do Rufus (3 Passos sem Erro)",
+                            "Rufus Quick Guide (3 Zero-Guesswork Steps)",
+                        ))
+                        .size(13.5)
+                        .color(palette::ACCENT_WINE_SOFT)
+                        .strong(),
+                    );
+                    ui.add_space(8.0);
+
+                    theme::step_badge(
+                        ui,
+                        "1",
+                        tr(lang, "Passo 1 — Dispositivo & ISO", "Step 1 — Device & ISO"),
+                        tr(
+                            lang,
+                            "A ISO Dark Skull já abre selecionada no Rufus (ou clique em SELECIONAR e pressione Ctrl+V). Selecione seu pendrive >= 8 GB em Dispositivo.",
+                            "The Dark Skull ISO opens pre-selected in Rufus (or click SELECT and press Ctrl+V). Choose your >= 8 GB USB drive under Device.",
+                        ),
+                    );
+                    ui.add_space(8.0);
+
+                    theme::step_badge(
+                        ui,
+                        "2",
+                        tr(
+                            lang,
+                            "Passo 2 — GPT + NTFS (Obrigatório)",
+                            "Step 2 — GPT + NTFS (Required)",
+                        ),
+                        tr(
+                            lang,
+                            "Mantenha Esquema de partição: GPT (PCs UEFI modernos) ou MBR (BIOS antiga) e Sistema de arquivos: NTFS (o install.esd tem 6.43 GiB > 4 GB FAT32; o Rufus ativa UEFI:NTFS automaticamente).",
+                            "Keep Partition scheme: GPT (modern UEFI PCs) or MBR (legacy BIOS) and File system: NTFS (install.esd is 6.43 GiB > 4 GB FAT32; Rufus enables UEFI:NTFS automatically).",
+                        ),
+                    );
+                    ui.add_space(8.0);
+
+                    theme::step_badge(
+                        ui,
+                        "3",
+                        tr(
+                            lang,
+                            "Passo 3 — Iniciar sem Conflito",
+                            "Step 3 — Start Without Conflict",
+                        ),
+                        tr(
+                            lang,
+                            "Clique em INICIAR. Quando abrir a janela \"Experiência de usuário do Windows\" do Rufus, DESMARQUE TODAS AS CAIXAS (a Dark Skull v3.4 já possui Autounattend.xml próprio com BypassNRO, Menu Clássico e OOBE otimizado).",
+                            "Click START. When Rufus opens the \"Windows User Experience\" dialog, UNCHECK ALL BOXES (Dark Skull v3.4 already ships its own Autounattend.xml with BypassNRO, Classic Menu and tuned OOBE).",
+                        ),
+                    );
+                },
+            );
+        });
+
+        ui.add_space(12.0);
+
+        // Section C — Method 2 (Direct Native UEFI Flasher: FAT32 + NTFS)
+        theme::full_width_card(ui, theme::card_frame(), |ui| {
+            theme::section_header(
+                ui,
+                tr(
+                    lang,
+                    "3. Método 2 (Sem Rufus): Gravar Direto no Pendrive (UEFI Nativo FAT32 + NTFS)",
+                    "3. Method 2 (No Rufus): Flash Directly to USB (Native UEFI FAT32 + NTFS)",
+                ),
+                Some(tr(
+                    lang,
+                    "Cria automaticamente um pendrive UEFI dual-partition sem depender de ferramentas externas.",
+                    "Automatically builds a dual-partition UEFI bootable USB drive without external software.",
+                )),
+            );
+
+            theme::full_width_card(
+                ui,
+                Frame::new()
+                    .fill(Color32::from_rgba_unmultiplied(245, 158, 11, 20))
+                    .stroke(Stroke::new(1.0, palette::WARNING))
+                    .corner_radius(CornerRadius::same(8))
+                    .inner_margin(Margin::same(12)),
+                |ui| {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(tr(
+                                lang,
+                                "ATENÇÃO — FORMATAÇÃO DESTRUTIVA: Formata o pendrive USB selecionado em GPT com partição FAT32 (1 GB) para boot UEFI + partição NTFS para a ISO (necessário pois install.esd > 4 GB), sem precisar abrir programas externos. TODOS OS DADOS do pendrive selecionado serão apagados.",
+                                "WARNING — DESTRUCTIVE FORMAT: Formats the selected USB drive as GPT with a 1 GB FAT32 UEFI boot partition + NTFS partition for the ISO (required because install.esd > 4 GB), with no external tools needed. ALL DATA on the selected drive will be erased.",
+                            ))
+                            .size(12.0)
+                            .color(palette::WARNING)
+                            .strong(),
+                        )
+                        .wrap(),
+                    );
+                },
+            );
+
+            ui.add_space(8.0);
+            let safe_drives: Vec<&UsbDriveInfo> = self
+                .usb_drives
+                .iter()
+                .filter(|d| {
+                    d.bus_type.eq_ignore_ascii_case("USB")
+                        && !d.is_system
+                        && !d.is_boot
+                        && d.meets_8gb_min
+                })
+                .collect();
+
+            if safe_drives.is_empty() {
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(tr(
+                            lang,
+                            "Nenhum pendrive USB seguro >= 8 GB selecionado/conectado. Conecte um pendrive >= 8 GB e clique em Atualizar Pendrives acima.",
+                            "No safe >= 8 GB USB drive detected/selected. Connect a >= 8 GB USB drive and click Refresh USB Drives above.",
+                        ))
+                        .size(12.0)
+                        .color(palette::TEXT_MUTED),
+                    )
+                    .wrap(),
+                );
+            } else {
+                ui.label(
+                    RichText::new(tr(
+                        lang,
+                        "Selecione o pendrive alvo para gravação direta:",
+                        "Select target USB drive for direct flash:",
+                    ))
+                    .size(12.5)
+                    .color(palette::TEXT_SECONDARY)
+                    .strong(),
+                );
+                ui.add_space(4.0);
+                for drive in &safe_drives {
+                    let letters = if drive.drive_letters.is_empty() {
+                        tr(lang, "Sem letra", "No letter").to_string()
+                    } else {
+                        drive.drive_letters.join(", ")
+                    };
+                    let radio_lbl = format!(
+                        "Disk #{} • {} ({}) • {} • {}",
+                        drive.disk_number,
+                        drive.friendly_name,
+                        letters,
+                        format_bytes(drive.size_bytes),
+                        drive.bus_type
+                    );
+                    let selected = self.selected_usb_disk == Some(drive.disk_number);
+                    if ui.radio(selected, radio_lbl).clicked() {
+                        self.selected_usb_disk = Some(drive.disk_number);
+                    }
+                }
+            }
+
+            let selected_safe = self.usb_drives.iter().find(|d| {
+                Some(d.disk_number) == self.selected_usb_disk
+                    && d.bus_type.eq_ignore_ascii_case("USB")
+                    && !d.is_system
+                    && !d.is_boot
+                    && d.meets_8gb_min
+            });
+
+            let disk_hint = selected_safe
+                .map(|d| format!("DISK {}", d.disk_number))
+                .unwrap_or_else(|| "DISK <N>".to_string());
+
+            let confirm_word = tr(lang, "GRAVAR", "FLASH");
+            let confirm_matches = selected_safe.is_some_and(|d| {
+                let c = self.usb_flash_confirm_buf.trim();
+                c.eq_ignore_ascii_case("GRAVAR")
+                    || c.eq_ignore_ascii_case("FLASH")
+                    || c.eq_ignore_ascii_case(&format!("DISK {}", d.disk_number))
+            });
+
+            ui.add_space(8.0);
+            ui.add(
+                egui::Label::new(
+                    RichText::new(format!(
+                        "{} {confirm_word} {} {disk_hint} {}:",
+                        tr(lang, "Confirmação obrigatória — digite", "Required confirmation — type"),
+                        tr(lang, "ou", "or"),
+                        tr(lang, "para confirmar formatação irreversível", "to confirm irreversible formatting"),
+                    ))
+                    .size(12.0)
+                    .color(palette::TEXT_SECONDARY)
+                    .strong(),
+                )
+                .wrap(),
+            );
+            ui.add_space(4.0);
+
+            let mut flash_clicked = false;
+            ui.horizontal(|ui| {
+                let avail_w = ui.available_width();
+                let gap = ui.spacing().item_spacing.x;
+                let btn_lbl = tr(
+                    lang,
+                    "Gravar ISO Direto no Pendrive USB",
+                    "Flash ISO Directly to USB Drive",
+                );
+                let galley = ui.painter().layout_no_wrap(
+                    btn_lbl.to_owned(),
+                    egui::FontId::proportional(12.5),
+                    Color32::PLACEHOLDER,
+                );
+                let btn_w = (galley.size().x + 28.0).max(84.0);
+                let input_outer_w = (avail_w - btn_w - gap).max(160.0);
+                let input_inner_w = (input_outer_w - 20.0).max(24.0);
+
+                ui.add(
+                    TextEdit::singleline(&mut self.usb_flash_confirm_buf)
+                        .font(egui::TextStyle::Monospace)
+                        .hint_text(format!("{confirm_word} / {disk_hint}"))
+                        .desired_width(input_inner_w)
+                        .min_size(vec2(input_outer_w, theme::CONTROL_HEIGHT))
+                        .margin(Margin::symmetric(10, 6)),
+                );
+
+                ui.add_enabled_ui(!busy && iso_exists && confirm_matches, |ui| {
+                    if theme::danger_button(ui, btn_lbl).clicked() {
+                        flash_clicked = true;
+                    }
+                });
+            });
+
+            if flash_clicked {
+                if let Some(target_disk) = selected_safe {
+                    let confirmation = self.usb_flash_confirm_buf.trim().to_string();
+                    let disk_number = target_disk.disk_number;
+                    self.usb_flash_confirm_buf.clear();
+                    self.start_job(
+                        StudioJob::FlashUsbDirect {
+                            iso_path: iso_path_clean,
+                            disk_number,
+                            confirmation,
+                        },
+                        true,
+                    );
+                }
+            }
+        });
+    }
+
+    // -------------------------------------------------------------------------
+    // Tab 3: Tweaks & Dark Skull v3.4 (All 27 FeatureToggles)
     // -------------------------------------------------------------------------
     fn render_tweaks_tab(&mut self, ui: &mut Ui) {
         let busy = self.active_job.is_some();
 
         // Action Bar
-        theme::toolbar_frame().show(ui, |ui| {
+        theme::full_width_card(ui, theme::toolbar_frame(), |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.add_enabled_ui(!busy, |ui| {
                     if theme::accent_button(
@@ -1555,384 +2532,411 @@ impl DarkSkullStudioApp {
             });
         });
 
-        ui.add_space(10.0);
+        ui.add_space(12.0);
 
         let lang = self.lang();
         // Enforce MANTIDOS invariants strictly in UI state
         self.cfg.features.keep_xbox_diagtrack = true;
         self.cfg.features.keep_default_mouse_accel = true;
 
-        ui.columns(2, |cols| {
-            // Card 1: Boot & Edition
-            theme::card_frame().show(&mut cols[0], |ui| {
-                theme::section_header(
-                    ui,
-                    tr(lang, "1. Boot, Edição & Layout $OEM$", "1. Boot, Edition & $OEM$ Layout"),
-                    Some(tr(
-                        lang,
-                        "Configuração do Autounattend, ei.cfg e redução para Rufus 8 GB.",
-                        "Autounattend, ei.cfg channel lock and Rufus 8 GB ISO trimming.",
-                    )),
-                );
-                toggle_row(
-                    ui,
-                    &mut self.cfg.features.oem_pro_ei_cfg,
-                    tr(lang, "ei.cfg Pro OEM + Canal Retail/OEM", "ei.cfg Windows 11 Pro OEM lock"),
-                    "oem_pro_ei_cfg",
-                );
-                toggle_row(
-                    ui,
-                    &mut self.cfg.features.bypass_nro_oobe,
-                    tr(
-                        lang,
-                        "BypassNRO & OOBE offline (conta local sem telemetria)",
-                        "BypassNRO & Offline OOBE (local account ready)",
-                    ),
-                    "bypass_nro_oobe",
-                );
-                toggle_row(
-                    ui,
-                    &mut self.cfg.features.classic_menu_specialize,
-                    tr(
-                        lang,
-                        "Menu de Contexto Clássico 26H2 (specialize)",
-                        "Win11 26H2 Classic Context Menu (specialize)",
-                    ),
-                    "classic_menu_specialize",
-                );
-                toggle_row(
-                    ui,
-                    &mut self.cfg.features.trim_iso_bloat_for_8gb,
-                    tr(
-                        lang,
-                        "Remover bloat da mídia ISO (support/upgrade/lang) p/ 8 GB",
-                        "Trim ISO media bloat (support/upgrade/extra langs) for 8 GB",
-                    ),
-                    "trim_iso_bloat_for_8gb",
-                );
-                toggle_row(
-                    ui,
-                    &mut self.cfg.features.use_oem_fast_patch_layout,
-                    tr(
-                        lang,
-                        "Usar layout $OEM$ Fast Patch (~45s sem remontar ESD)",
-                        "Use $OEM$ Fast Patch layout (~45s without remounting ESD)",
-                    ),
-                    "use_oem_fast_patch_layout",
-                );
-            });
+        let f = &mut self.cfg.features;
+        theme::responsive_two_columns(
+            ui,
+            940.0,
+            |left_ui| {
+                // Card 1: Boot & Edition
+                theme::full_width_card(left_ui, theme::card_frame(), |ui| {
+                    theme::section_header(
+                        ui,
+                        tr(
+                            lang,
+                            "1. Boot, Edição & Layout $OEM$",
+                            "1. Boot, Edition & $OEM$ Layout",
+                        ),
+                        Some(tr(
+                            lang,
+                            "Configuração do Autounattend, ei.cfg e redução para Rufus 8 GB.",
+                            "Autounattend, ei.cfg channel lock and Rufus 8 GB ISO trimming.",
+                        )),
+                    );
+                    toggle_row(
+                        ui,
+                        &mut f.oem_pro_ei_cfg,
+                        tr(
+                            lang,
+                            "ei.cfg Pro OEM + Canal Retail/OEM",
+                            "ei.cfg Windows 11 Pro OEM lock",
+                        ),
+                        "oem_pro_ei_cfg",
+                    );
+                    toggle_row(
+                        ui,
+                        &mut f.bypass_nro_oobe,
+                        tr(
+                            lang,
+                            "BypassNRO & OOBE offline (conta local sem telemetria)",
+                            "BypassNRO & Offline OOBE (local account ready)",
+                        ),
+                        "bypass_nro_oobe",
+                    );
+                    toggle_row(
+                        ui,
+                        &mut f.classic_menu_specialize,
+                        tr(
+                            lang,
+                            "Menu de Contexto Clássico 26H2 (specialize)",
+                            "Win11 26H2 Classic Context Menu (specialize)",
+                        ),
+                        "classic_menu_specialize",
+                    );
+                    toggle_row(
+                        ui,
+                        &mut f.trim_iso_bloat_for_8gb,
+                        tr(
+                            lang,
+                            "Remover bloat da mídia ISO (support/upgrade/lang) p/ 8 GB",
+                            "Trim ISO media bloat (support/upgrade/extra langs) for 8 GB",
+                        ),
+                        "trim_iso_bloat_for_8gb",
+                    );
+                    toggle_row(
+                        ui,
+                        &mut f.use_oem_fast_patch_layout,
+                        tr(
+                            lang,
+                            "Usar layout $OEM$ Fast Patch (~45s sem remontar ESD)",
+                            "Use $OEM$ Fast Patch layout (~45s without remounting ESD)",
+                        ),
+                        "use_oem_fast_patch_layout",
+                    );
+                });
 
-            cols[0].add_space(10.0);
+                left_ui.add_space(12.0);
 
-            // Card 2: Offline Updates & Essentials
-            theme::card_frame().show(&mut cols[0], |ui| {
-                theme::section_header(
-                    ui,
-                    tr(lang, "2. Updates Offline & Essenciais", "2. Offline Updates & Essentials"),
-                    Some(tr(
-                        lang,
-                        "Integração DISM em Full Build: LCU 26H2, .NET, Defender e WinGet.",
-                        "DISM Full Build slipstreaming: LCU 26H2, .NET, Defender and WinGet.",
-                    )),
-                );
-                toggle_row(
-                    ui,
-                    &mut self.cfg.features.slipstream_lcu_26h2,
-                    tr(
-                        lang,
-                        "Integrar LCU 26H2 (Build 26300.10251 .msu)",
-                        "Slipstream LCU 26H2 (Build 26300.10251 .msu)",
-                    ),
-                    "slipstream_lcu_26h2",
-                );
-                toggle_row(
-                    ui,
-                    &mut self.cfg.features.slipstream_dotnet_cu,
-                    tr(
-                        lang,
-                        "Integrar .NET Cumulative Update (.msu/.cab)",
-                        "Slipstream .NET Cumulative Update (.msu/.cab)",
-                    ),
-                    "slipstream_dotnet_cu",
-                );
-                toggle_row(
-                    ui,
-                    &mut self.cfg.features.slipstream_defender_kit,
-                    tr(
-                        lang,
-                        "Integrar Microsoft Defender Offline Kit",
-                        "Slipstream Microsoft Defender Offline Kit",
-                    ),
-                    "slipstream_defender_kit",
-                );
-                toggle_row(
-                    ui,
-                    &mut self.cfg.features.provision_winget_offline,
-                    tr(
-                        lang,
-                        "Provisionar WinGet v1.30.320 Offline (.msixbundle + License)",
-                        "Provision WinGet v1.30.320 Offline (.msixbundle + License)",
-                    ),
-                    "provision_winget_offline",
-                );
-                toggle_row(
-                    ui,
-                    &mut self.cfg.features.win_sxs_reset_base,
-                    tr(
-                        lang,
-                        "DISM /Cleanup-Image /StartComponentCleanup /ResetBase",
-                        "DISM /Cleanup-Image /StartComponentCleanup /ResetBase",
-                    ),
-                    "win_sxs_reset_base",
-                );
-            });
+                // Card 2: Offline Updates & Essentials
+                theme::full_width_card(left_ui, theme::card_frame(), |ui| {
+                    theme::section_header(
+                        ui,
+                        tr(
+                            lang,
+                            "2. Updates Offline & Essenciais",
+                            "2. Offline Updates & Essentials",
+                        ),
+                        Some(tr(
+                            lang,
+                            "Integração DISM em Full Build: LCU 26H2, .NET, Defender e WinGet.",
+                            "DISM Full Build slipstreaming: LCU 26H2, .NET, Defender and WinGet.",
+                        )),
+                    );
+                    toggle_row(
+                        ui,
+                        &mut f.slipstream_lcu_26h2,
+                        tr(
+                            lang,
+                            "Integrar LCU 26H2 (Build 26300.10251 .msu)",
+                            "Slipstream LCU 26H2 (Build 26300.10251 .msu)",
+                        ),
+                        "slipstream_lcu_26h2",
+                    );
+                    toggle_row(
+                        ui,
+                        &mut f.slipstream_dotnet_cu,
+                        tr(
+                            lang,
+                            "Integrar .NET Cumulative Update (.msu/.cab)",
+                            "Slipstream .NET Cumulative Update (.msu/.cab)",
+                        ),
+                        "slipstream_dotnet_cu",
+                    );
+                    toggle_row(
+                        ui,
+                        &mut f.slipstream_defender_kit,
+                        tr(
+                            lang,
+                            "Integrar Microsoft Defender Offline Kit",
+                            "Slipstream Microsoft Defender Offline Kit",
+                        ),
+                        "slipstream_defender_kit",
+                    );
+                    toggle_row(
+                        ui,
+                        &mut f.provision_winget_offline,
+                        tr(
+                            lang,
+                            "Provisionar WinGet v1.30.320 Offline (.msixbundle + License)",
+                            "Provision WinGet v1.30.320 Offline (.msixbundle + License)",
+                        ),
+                        "provision_winget_offline",
+                    );
+                    toggle_row(
+                        ui,
+                        &mut f.win_sxs_reset_base,
+                        tr(
+                            lang,
+                            "DISM /Cleanup-Image /StartComponentCleanup /ResetBase",
+                            "DISM /Cleanup-Image /StartComponentCleanup /ResetBase",
+                        ),
+                        "win_sxs_reset_base",
+                    );
+                });
+            },
+            |right_ui| {
+                // Card 3: Pre-OOBE & Preinstalled Apps
+                theme::full_width_card(right_ui, theme::card_frame(), |ui| {
+                    theme::section_header(
+                        ui,
+                        tr(
+                            lang,
+                            "3. Pre-OOBE & Apps Pré-Instalados",
+                            "3. Pre-OOBE & Preinstalled Apps",
+                        ),
+                        Some(tr(
+                            lang,
+                            "SetupComplete.cmd, ferramentas Dark Skull e correção VMware NAT.",
+                            "SetupComplete.cmd installers, Dark Skull tools and VMware NAT fix.",
+                        )),
+                    );
+                    toggle_row(
+                        ui,
+                        &mut f.pre_oobe_vc_chrome_winrar,
+                        tr(
+                            lang,
+                            "Pre-OOBE: VC++ Runtimes, Chrome Enterprise & WinRAR",
+                            "Pre-OOBE: VC++ Runtimes, Chrome Enterprise & WinRAR",
+                        ),
+                        "pre_oobe_vc_chrome_winrar",
+                    );
+                    toggle_row(
+                        ui,
+                        &mut f.pre_oobe_sharex,
+                        tr(
+                            lang,
+                            "Pre-OOBE: ShareX x64 (captura/screenshot)",
+                            "Pre-OOBE: ShareX x64 (capture/screenshot)",
+                        ),
+                        "pre_oobe_sharex",
+                    );
+                    toggle_row(
+                        ui,
+                        &mut f.preinstall_ghost_uninstaller,
+                        tr(
+                            lang,
+                            "Pré-instalar Ghost Uninstaller (Obsidian Dark)",
+                            "Preinstall Ghost Uninstaller (Obsidian Dark)",
+                        ),
+                        "preinstall_ghost_uninstaller",
+                    );
+                    toggle_row(
+                        ui,
+                        &mut f.preinstall_win_memory_cleaner,
+                        tr(
+                            lang,
+                            "Pré-instalar WinMemoryCleaner",
+                            "Preinstall WinMemoryCleaner",
+                        ),
+                        "preinstall_win_memory_cleaner",
+                    );
+                    toggle_row(
+                        ui,
+                        &mut f.chrome_default_browser_pre_oobe,
+                        tr(
+                            lang,
+                            "Chrome como Navegador Padrão no Pre-OOBE (DefaultApps)",
+                            "Set Chrome Default Browser Pre-OOBE (DefaultApps)",
+                        ),
+                        "chrome_default_browser_pre_oobe",
+                    );
+                    toggle_row(
+                        ui,
+                        &mut f.vmware_nat_nbns_fix,
+                        tr(
+                            lang,
+                            "VMware NAT / NBNS Fix (Fix-VMwareNat.ps1)",
+                            "VMware NAT / NBNS Fix (Fix-VMwareNat.ps1)",
+                        ),
+                        "vmware_nat_nbns_fix",
+                    );
+                });
 
-            // Card 3: Pre-OOBE & Preinstalled Apps
-            theme::card_frame().show(&mut cols[1], |ui| {
-                theme::section_header(
-                    ui,
-                    tr(
-                        lang,
-                        "3. Pre-OOBE & Apps Pré-Instalados",
-                        "3. Pre-OOBE & Preinstalled Apps",
-                    ),
-                    Some(tr(
-                        lang,
-                        "SetupComplete.cmd, ferramentas Dark Skull e correção VMware NAT.",
-                        "SetupComplete.cmd installers, Dark Skull tools and VMware NAT fix.",
-                    )),
-                );
-                toggle_row(
-                    ui,
-                    &mut self.cfg.features.pre_oobe_vc_chrome_winrar,
-                    tr(
-                        lang,
-                        "Pre-OOBE: VC++ Runtimes, Chrome Enterprise & WinRAR",
-                        "Pre-OOBE: VC++ Runtimes, Chrome Enterprise & WinRAR",
-                    ),
-                    "pre_oobe_vc_chrome_winrar",
-                );
-                toggle_row(
-                    ui,
-                    &mut self.cfg.features.pre_oobe_sharex,
-                    tr(
-                        lang,
-                        "Pre-OOBE: ShareX x64 (captura/screenshot)",
-                        "Pre-OOBE: ShareX x64 (capture/screenshot)",
-                    ),
-                    "pre_oobe_sharex",
-                );
-                toggle_row(
-                    ui,
-                    &mut self.cfg.features.preinstall_ghost_uninstaller,
-                    tr(
-                        lang,
-                        "Pré-instalar Ghost Uninstaller (Obsidian Dark)",
-                        "Preinstall Ghost Uninstaller (Obsidian Dark)",
-                    ),
-                    "preinstall_ghost_uninstaller",
-                );
-                toggle_row(
-                    ui,
-                    &mut self.cfg.features.preinstall_win_memory_cleaner,
-                    tr(
-                        lang,
-                        "Pré-instalar WinMemoryCleaner",
-                        "Preinstall WinMemoryCleaner",
-                    ),
-                    "preinstall_win_memory_cleaner",
-                );
-                toggle_row(
-                    ui,
-                    &mut self.cfg.features.chrome_default_browser_pre_oobe,
-                    tr(
-                        lang,
-                        "Chrome como Navegador Padrão no Pre-OOBE (DefaultApps)",
-                        "Set Chrome Default Browser Pre-OOBE (DefaultApps)",
-                    ),
-                    "chrome_default_browser_pre_oobe",
-                );
-                toggle_row(
-                    ui,
-                    &mut self.cfg.features.vmware_nat_nbns_fix,
-                    tr(
-                        lang,
-                        "VMware NAT / NBNS Fix (Fix-VMwareNat.ps1)",
-                        "VMware NAT / NBNS Fix (Fix-VMwareNat.ps1)",
-                    ),
-                    "vmware_nat_nbns_fix",
-                );
-            });
+                right_ui.add_space(12.0);
 
-            cols[1].add_space(10.0);
+                // Card 4: Shell, Privacy & RTX 4060 Gaming (+ Locked MANTIDOS Safelist)
+                theme::full_width_card(right_ui, theme::card_frame(), |ui| {
+                    theme::section_header(
+                        ui,
+                        tr(
+                            lang,
+                            "4. Shell, Privacidade & RTX 4060 Gaming",
+                            "4. Shell, Privacy & RTX 4060 Gaming",
+                        ),
+                        Some(tr(
+                            lang,
+                            "Segurança contra UCPD.sys, remoção limpa de Edge/OneDrive e safelist MANTIDOS.",
+                            "UCPD.sys-safe tweaks, clean Edge/OneDrive removal and locked MANTIDOS safelist.",
+                        )),
+                    );
 
-            // Card 4: Shell, Privacy & RTX 4060 Gaming (+ Locked MANTIDOS Safelist)
-            theme::card_frame().show(&mut cols[1], |ui| {
-                theme::section_header(
-                    ui,
-                    tr(
-                        lang,
-                        "4. Shell, Privacidade & RTX 4060 Gaming",
-                        "4. Shell, Privacy & RTX 4060 Gaming",
-                    ),
-                    Some(tr(
-                        lang,
-                        "Segurança contra UCPD.sys, remoção limpa de Edge/OneDrive e safelist MANTIDOS.",
-                        "UCPD.sys-safe tweaks, clean Edge/OneDrive removal and locked MANTIDOS safelist.",
-                    )),
-                );
+                    // Locked MANTIDOS Safelist Badges
+                    theme::full_width_card(
+                        ui,
+                        Frame::new()
+                            .fill(Color32::from_rgba_unmultiplied(16, 185, 129, 18))
+                            .stroke(Stroke::new(
+                                1.0,
+                                Color32::from_rgba_unmultiplied(16, 185, 129, 85),
+                            ))
+                            .corner_radius(CornerRadius::same(8))
+                            .inner_margin(Margin::same(10)),
+                        |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                theme::status_pill(
+                                    ui,
+                                    tr(lang, "MANTIDO • BLOQUEADO", "MANTIDO • LOCKED"),
+                                    palette::SUCCESS,
+                                );
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(tr(
+                                            lang,
+                                            "Xbox / DiagTrack preservado (keep_xbox_diagtrack = true)",
+                                            "Xbox / DiagTrack preserved (keep_xbox_diagtrack = true)",
+                                        ))
+                                        .size(12.0)
+                                        .color(palette::TEXT_PRIMARY),
+                                    )
+                                    .wrap(),
+                                );
+                            });
+                            ui.add_space(4.0);
+                            ui.horizontal_wrapped(|ui| {
+                                theme::status_pill(
+                                    ui,
+                                    tr(lang, "MANTIDO • BLOQUEADO", "MANTIDO • LOCKED"),
+                                    palette::SUCCESS,
+                                );
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(tr(
+                                            lang,
+                                            "Aceleração padrão do mouse preservada (keep_default_mouse_accel = true)",
+                                            "Default Mouse Accel preserved (keep_default_mouse_accel = true)",
+                                        ))
+                                        .size(12.0)
+                                        .color(palette::TEXT_PRIMARY),
+                                    )
+                                    .wrap(),
+                                );
+                            });
+                        },
+                    );
 
-                // Locked MANTIDOS Safelist Badges
-                Frame::new()
-                    .fill(Color32::from_rgba_unmultiplied(16, 185, 129, 18))
-                    .stroke(Stroke::new(
-                        1.0,
-                        Color32::from_rgba_unmultiplied(16, 185, 129, 85),
-                    ))
-                    .corner_radius(CornerRadius::same(8))
-                    .inner_margin(Margin::same(8))
-                    .show(ui, |ui| {
-                        ui.horizontal_wrapped(|ui| {
-                            theme::status_pill(
-                                ui,
-                                tr(lang, "MANTIDO • BLOQUEADO", "MANTIDO • LOCKED"),
-                                palette::SUCCESS,
-                            );
-                            ui.label(
-                                RichText::new(tr(
-                                    lang,
-                                    "Xbox / DiagTrack preservado (keep_xbox_diagtrack = true)",
-                                    "Xbox / DiagTrack preserved (keep_xbox_diagtrack = true)",
-                                ))
-                                .size(12.0)
-                                .color(palette::TEXT_PRIMARY),
-                            );
-                        });
-                        ui.add_space(4.0);
-                        ui.horizontal_wrapped(|ui| {
-                            theme::status_pill(
-                                ui,
-                                tr(lang, "MANTIDO • BLOQUEADO", "MANTIDO • LOCKED"),
-                                palette::SUCCESS,
-                            );
-                            ui.label(
-                                RichText::new(tr(
-                                    lang,
-                                    "Aceleração padrão do mouse preservada (keep_default_mouse_accel = true)",
-                                    "Default Mouse Accel preserved (keep_default_mouse_accel = true)",
-                                ))
-                                .size(12.0)
-                                .color(palette::TEXT_PRIMARY),
-                            );
-                        });
-                    });
+                    ui.add_space(6.0);
 
-                ui.add_space(6.0);
-
-                toggle_row(
-                    ui,
-                    &mut self.cfg.features.remove_edge_keep_webview2,
-                    tr(
-                        lang,
-                        "Remover Microsoft Edge mantendo WebView2 Runtime",
-                        "Remove Microsoft Edge while keeping WebView2 Runtime",
-                    ),
-                    "remove_edge_keep_webview2",
-                );
-                toggle_row(
-                    ui,
-                    &mut self.cfg.features.remove_onedrive_full,
-                    tr(
-                        lang,
-                        "Remover OneDrive completamente (Setup + Run)",
-                        "Remove OneDrive completely (Setup + Run)",
-                    ),
-                    "remove_onedrive_full",
-                );
-                toggle_row(
-                    ui,
-                    &mut self.cfg.features.debloat_19_appx_caps_feats,
-                    tr(
-                        lang,
-                        "Debloat 19 AppX / Capabilities / Optional Features",
-                        "Debloat 19 AppX / Capabilities / Optional Features",
-                    ),
-                    "debloat_19_appx_caps_feats",
-                );
-                toggle_row(
-                    ui,
-                    &mut self.cfg.features.winrt_4k_lockscreen_spotlight_off,
-                    tr(
-                        lang,
-                        "Lockscreen WinRT 4K + Windows Spotlight desativado",
-                        "WinRT 4K Lockscreen + Windows Spotlight disabled",
-                    ),
-                    "winrt_4k_lockscreen_spotlight_off",
-                );
-                toggle_row(
-                    ui,
-                    &mut self.cfg.features.rtx_4060_hags_vrr_windowed,
-                    tr(
-                        lang,
-                        "RTX 4060: HAGS + VRR + Otimizações Modo Janela",
-                        "RTX 4060: HAGS + VRR + Windowed Game Optimizations",
-                    ),
-                    "rtx_4060_hags_vrr_windowed",
-                );
-                toggle_row(
-                    ui,
-                    &mut self.cfg.features.chrome_slim_policies,
-                    tr(
-                        lang,
-                        "Políticas Chrome Slim (sem AI/Promo/Background)",
-                        "Chrome Slim Policies (no AI/Promo/Background)",
-                    ),
-                    "chrome_slim_policies",
-                );
-                toggle_row(
-                    ui,
-                    &mut self.cfg.features.anti_bitlocker_no_reserved_storage,
-                    tr(
-                        lang,
-                        "Anti-BitLocker automático + Sem Reserved Storage",
-                        "Prevent auto-BitLocker + Disable Reserved Storage",
-                    ),
-                    "anti_bitlocker_no_reserved_storage",
-                );
-                toggle_row(
-                    ui,
-                    &mut self.cfg.features.cloudflare_dns_ipv4_ipv6_doh,
-                    tr(
-                        lang,
-                        "Cloudflare DNS IPv4/IPv6 + DoH (1.1.1.1 / 1.0.0.1)",
-                        "Cloudflare DNS IPv4/IPv6 + DoH (1.1.1.1 / 1.0.0.1)",
-                    ),
-                    "cloudflare_dns_ipv4_ipv6_doh",
-                );
-                toggle_row(
-                    ui,
-                    &mut self.cfg.features.ai_stack_clean_npm_autostart,
-                    tr(
-                        lang,
-                        "AI Stack limpo + npm autostart sem bloat",
-                        "Clean AI Stack + npm autostart setup",
-                    ),
-                    "ai_stack_clean_npm_autostart",
-                );
-            });
-        });
+                    toggle_row(
+                        ui,
+                        &mut f.remove_edge_keep_webview2,
+                        tr(
+                            lang,
+                            "Remover Microsoft Edge mantendo WebView2 Runtime",
+                            "Remove Microsoft Edge while keeping WebView2 Runtime",
+                        ),
+                        "remove_edge_keep_webview2",
+                    );
+                    toggle_row(
+                        ui,
+                        &mut f.remove_onedrive_full,
+                        tr(
+                            lang,
+                            "Remover OneDrive completamente (Setup + Run)",
+                            "Remove OneDrive completely (Setup + Run)",
+                        ),
+                        "remove_onedrive_full",
+                    );
+                    toggle_row(
+                        ui,
+                        &mut f.debloat_19_appx_caps_feats,
+                        tr(
+                            lang,
+                            "Debloat 19 AppX / Capabilities / Optional Features",
+                            "Debloat 19 AppX / Capabilities / Optional Features",
+                        ),
+                        "debloat_19_appx_caps_feats",
+                    );
+                    toggle_row(
+                        ui,
+                        &mut f.winrt_4k_lockscreen_spotlight_off,
+                        tr(
+                            lang,
+                            "Lockscreen WinRT 4K + Windows Spotlight desativado",
+                            "WinRT 4K Lockscreen + Windows Spotlight disabled",
+                        ),
+                        "winrt_4k_lockscreen_spotlight_off",
+                    );
+                    toggle_row(
+                        ui,
+                        &mut f.rtx_4060_hags_vrr_windowed,
+                        tr(
+                            lang,
+                            "RTX 4060: HAGS + VRR + Otimizações Modo Janela",
+                            "RTX 4060: HAGS + VRR + Windowed Game Optimizations",
+                        ),
+                        "rtx_4060_hags_vrr_windowed",
+                    );
+                    toggle_row(
+                        ui,
+                        &mut f.chrome_slim_policies,
+                        tr(
+                            lang,
+                            "Políticas Chrome Slim (sem AI/Promo/Background)",
+                            "Chrome Slim Policies (no AI/Promo/Background)",
+                        ),
+                        "chrome_slim_policies",
+                    );
+                    toggle_row(
+                        ui,
+                        &mut f.anti_bitlocker_no_reserved_storage,
+                        tr(
+                            lang,
+                            "Anti-BitLocker automático + Sem Reserved Storage",
+                            "Prevent auto-BitLocker + Disable Reserved Storage",
+                        ),
+                        "anti_bitlocker_no_reserved_storage",
+                    );
+                    toggle_row(
+                        ui,
+                        &mut f.cloudflare_dns_ipv4_ipv6_doh,
+                        tr(
+                            lang,
+                            "Cloudflare DNS IPv4/IPv6 + DoH (1.1.1.1 / 1.0.0.1)",
+                            "Cloudflare DNS IPv4/IPv6 + DoH (1.1.1.1 / 1.0.0.1)",
+                        ),
+                        "cloudflare_dns_ipv4_ipv6_doh",
+                    );
+                    toggle_row(
+                        ui,
+                        &mut f.ai_stack_clean_npm_autostart,
+                        tr(
+                            lang,
+                            "AI Stack limpo + npm autostart sem bloat",
+                            "Clean AI Stack + npm autostart setup",
+                        ),
+                        "ai_stack_clean_npm_autostart",
+                    );
+                });
+            },
+        );
     }
 
     // -------------------------------------------------------------------------
-    // Tab 3: Apps & Payloads + Official Catalog Downloader
+    // Tab 4: Apps & Payloads + Official Catalog Downloader
     // -------------------------------------------------------------------------
     fn render_payloads_tab(&mut self, ui: &mut Ui) {
         let busy = self.active_job.is_some();
         let lang = self.lang();
         let mut pending_download: Option<String> = None;
 
-        // Official Catalog Downloader Cards
-        theme::card_frame().show(ui, |ui| {
+        // Official Catalog Downloader Cards (Responsive 2-column or 1-column)
+        theme::full_width_card(ui, theme::card_frame(), |ui| {
             theme::section_header(
                 ui,
                 tr(
@@ -1947,104 +2951,143 @@ impl DarkSkullStudioApp {
                 )),
             );
 
-            ui.columns(2, |cols| {
-                for (idx, asset) in self.catalog_assets.iter().enumerate() {
-                    let col = &mut cols[idx % 2];
-                    let staged_size = asset_status(&self.cfg, asset);
-
+            let render_catalog_item = |ui: &mut Ui, asset: &CatalogAsset, cfg: &StudioConfig| -> Option<String> {
+                let mut dl = None;
+                let staged_size = asset_status(cfg, asset);
+                theme::full_width_card(
+                    ui,
                     Frame::new()
                         .fill(palette::BG_ELEVATED)
                         .stroke(Stroke::new(1.0, palette::BORDER_SUBTLE))
                         .corner_radius(CornerRadius::same(8))
-                        .inner_margin(Margin::same(10))
-                        .show(col, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.label(
-                                    RichText::new(asset.name)
-                                        .size(13.5)
-                                        .color(palette::TEXT_PRIMARY)
-                                        .strong(),
-                                );
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    match staged_size {
-                                        Some(bytes) => {
-                                            theme::status_pill(
-                                                ui,
-                                                &format!(
-                                                    "{} ({})",
-                                                    tr(lang, "No Staging", "Staged"),
-                                                    format_bytes(bytes)
-                                                ),
-                                                palette::SUCCESS,
-                                            );
-                                        }
-                                        None => {
-                                            theme::status_pill(
-                                                ui,
-                                                tr(lang, "Ausente", "Missing"),
-                                                palette::WARNING,
-                                            );
-                                        }
-                                    }
-                                });
-                            });
-
-                            ui.add_space(3.0);
+                        .inner_margin(Margin::same(12)),
+                    |ui| {
+                        ui.horizontal_wrapped(|ui| {
                             ui.label(
-                                RichText::new(asset.description)
-                                    .size(11.5)
-                                    .color(palette::TEXT_SECONDARY),
+                                RichText::new(asset.name)
+                                    .size(13.5)
+                                    .color(palette::TEXT_PRIMARY)
+                                    .strong(),
                             );
-                            ui.add_space(3.0);
-                            ui.label(
+                            match staged_size {
+                                Some(bytes) => {
+                                    theme::status_pill(
+                                        ui,
+                                        &format!(
+                                            "{} ({})",
+                                            tr(lang, "No Staging", "Staged"),
+                                            format_bytes(bytes)
+                                        ),
+                                        palette::SUCCESS,
+                                    );
+                                }
+                                None => {
+                                    theme::status_pill(
+                                        ui,
+                                        tr(lang, "Ausente", "Missing"),
+                                        palette::WARNING,
+                                    );
+                                }
+                            }
+                        });
+
+                        ui.add_space(4.0);
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(asset.description)
+                                    .size(12.0)
+                                    .color(palette::TEXT_SECONDARY),
+                            )
+                            .wrap(),
+                        );
+                        ui.add_space(4.0);
+                        ui.add(
+                            egui::Label::new(
                                 RichText::new(format!(
                                     "{} -> {}",
                                     asset.source_label, asset.target_rel_path
                                 ))
-                                .size(10.5)
+                                .size(11.0)
                                 .monospace()
                                 .color(palette::TEXT_MUTED),
-                            );
-                            ui.add_space(6.0);
+                            )
+                            .wrap(),
+                        );
+                        ui.add_space(8.0);
 
-                            ui.horizontal(|ui| {
-                                ui.add_enabled_ui(!busy, |ui| {
-                                    let btn_lbl = if staged_size.is_some() {
-                                        tr(lang, "Atualizar", "Update")
-                                    } else {
-                                        tr(lang, "Baixar", "Download")
-                                    };
-                                    if theme::accent_button(ui, btn_lbl).clicked() {
-                                        pending_download = Some(asset.id.to_string());
-                                    }
-                                });
-                            });
+                        ui.add_enabled_ui(!busy, |ui| {
+                            let btn_lbl = if staged_size.is_some() {
+                                tr(lang, "Atualizar", "Update")
+                            } else {
+                                tr(lang, "Baixar", "Download")
+                            };
+                            if theme::accent_button(ui, btn_lbl).clicked() {
+                                dl = Some(asset.id.to_string());
+                            }
                         });
-                    col.add_space(8.0);
+                    },
+                );
+                dl
+            };
+
+            if ui.available_width() >= 760.0 {
+                let assets = &self.catalog_assets;
+                for pair in assets.chunks(2) {
+                    if let Some(second) = pair.get(1) {
+                        ui.columns(2, |cols| {
+                            cols[0].set_min_width(cols[0].available_width().max(0.0));
+                            cols[1].set_min_width(cols[1].available_width().max(0.0));
+                            if let Some(id) = render_catalog_item(&mut cols[0], &pair[0], &self.cfg)
+                            {
+                                pending_download = Some(id);
+                            }
+                            if let Some(id) = render_catalog_item(&mut cols[1], second, &self.cfg) {
+                                pending_download = Some(id);
+                            }
+                        });
+                    } else if let Some(id) = render_catalog_item(ui, &pair[0], &self.cfg) {
+                        pending_download = Some(id);
+                    }
+                    ui.add_space(8.0);
                 }
-            });
+            } else {
+                for asset in &self.catalog_assets {
+                    if let Some(id) = render_catalog_item(ui, asset, &self.cfg) {
+                        pending_download = Some(id);
+                    }
+                    ui.add_space(8.0);
+                }
+            }
         });
 
         if let Some(asset_id) = pending_download {
             self.start_job(StudioJob::DownloadCatalogAsset { asset_id }, true);
         }
 
-        ui.add_space(10.0);
+        ui.add_space(12.0);
 
         // Live payload-manifest.json Table
-        theme::card_frame().show(ui, |ui| {
+        theme::full_width_card(ui, theme::card_frame(), |ui| {
+            let mut reload_clicked = false;
             ui.horizontal(|ui| {
-                theme::section_header(
-                    ui,
-                    "payload-manifest.json",
-                    Some(self.t(
-                        "Instaladores offline verificados para SetupComplete / Pre-OOBE / Post-OOBE.",
-                        "Offline installers verified for SetupComplete / Pre-OOBE / Post-OOBE.",
-                    )),
+                let left_w = (ui.available_width() - 250.0).max(200.0);
+                ui.allocate_ui_with_layout(
+                    vec2(left_w, 0.0),
+                    Layout::top_down(Align::LEFT),
+                    |ui| {
+                        theme::section_header(
+                            ui,
+                            "payload-manifest.json",
+                            Some(self.t(
+                                "Instaladores offline verificados para SetupComplete / Pre-OOBE / Post-OOBE.",
+                                "Offline installers verified for SetupComplete / Pre-OOBE / Post-OOBE.",
+                            )),
+                        );
+                    },
                 );
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.with_layout(Layout::right_to_left(Align::TOP), |ui| {
                     if theme::secondary_button(ui, self.t("Recarregar", "Reload")).clicked() {
-                        self.refresh_manifest();
+                        reload_clicked = true;
                     }
                     if let Some(m) = &self.manifest {
                         theme::status_pill(
@@ -2060,9 +3103,14 @@ impl DarkSkullStudioApp {
                     }
                 });
             });
+            if reload_clicked {
+                self.refresh_manifest();
+            }
 
             if let Some(err) = &self.manifest_error {
-                ui.label(RichText::new(err).color(palette::WARNING).size(12.0));
+                ui.add(
+                    egui::Label::new(RichText::new(err).color(palette::WARNING).size(12.0)).wrap(),
+                );
             } else if let Some(manifest) = &self.manifest {
                 ui.label(
                     RichText::new(format!(
@@ -2072,91 +3120,101 @@ impl DarkSkullStudioApp {
                     .size(11.5)
                     .color(palette::TEXT_MUTED),
                 );
-                ui.add_space(6.0);
+                ui.add_space(8.0);
 
-                ScrollArea::horizontal().show(ui, |ui| {
-                    egui::Grid::new("payload_manifest_table")
-                        .num_columns(7)
-                        .striped(true)
-                        .spacing([12.0, 6.0])
-                        .show(ui, |ui| {
-                            let headers = [
-                                self.t("Produto", "Product"),
-                                self.t("Arquivo", "FileName"),
-                                self.t("Fase", "Phase"),
-                                self.t("Perfil", "Profile"),
-                                self.t("Tamanho", "Size"),
-                                self.t("Assinatura", "Signature"),
-                                "SHA-256",
-                            ];
-                            for h in headers {
-                                ui.label(
-                                    RichText::new(h)
-                                        .size(11.5)
-                                        .color(palette::ACCENT_WINE_SOFT)
-                                        .strong(),
-                                );
-                            }
-                            ui.end_row();
-
-                            for item in &manifest.offline_installers {
-                                ui.label(
-                                    RichText::new(&item.product)
-                                        .size(12.0)
-                                        .color(palette::TEXT_PRIMARY)
-                                        .strong(),
-                                );
-                                ui.label(
-                                    RichText::new(&item.file_name)
-                                        .size(11.5)
-                                        .monospace()
-                                        .color(palette::TEXT_SECONDARY),
-                                );
-                                ui.label(RichText::new(&item.phase).size(11.5).color(palette::TEXT_SECONDARY));
-                                ui.label(RichText::new(&item.profile).size(11.5).color(palette::TEXT_MUTED));
-                                ui.label(
-                                    RichText::new(format_bytes(item.bytes))
-                                        .size(11.5)
-                                        .color(palette::TEXT_PRIMARY),
-                                );
-
-                                let sig_ok = item.sig_status.eq_ignore_ascii_case("Valid");
-                                theme::status_pill(
-                                    ui,
-                                    &item.sig_status,
-                                    if sig_ok {
-                                        palette::SUCCESS
-                                    } else {
-                                        palette::WARNING
-                                    },
-                                );
-
-                                let sha_prefix: String = item.sha256.chars().take(16).collect();
-                                ui.label(
-                                    RichText::new(format!("{sha_prefix}…"))
-                                        .size(11.0)
-                                        .monospace()
-                                        .color(palette::TEXT_MUTED),
-                                )
-                                .on_hover_text(&item.sha256);
-
+                ScrollArea::horizontal()
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        egui::Grid::new("payload_manifest_table")
+                            .num_columns(7)
+                            .striped(true)
+                            .spacing([14.0, 6.0])
+                            .show(ui, |ui| {
+                                let headers = [
+                                    self.t("Produto", "Product"),
+                                    self.t("Arquivo", "FileName"),
+                                    self.t("Fase", "Phase"),
+                                    self.t("Perfil", "Profile"),
+                                    self.t("Tamanho", "Size"),
+                                    self.t("Assinatura", "Signature"),
+                                    "SHA-256",
+                                ];
+                                for h in headers {
+                                    ui.label(
+                                        RichText::new(h)
+                                            .size(11.5)
+                                            .color(palette::ACCENT_WINE_SOFT)
+                                            .strong(),
+                                    );
+                                }
                                 ui.end_row();
-                            }
-                        });
-                });
+
+                                for item in &manifest.offline_installers {
+                                    ui.label(
+                                        RichText::new(&item.product)
+                                            .size(12.0)
+                                            .color(palette::TEXT_PRIMARY)
+                                            .strong(),
+                                    );
+                                    ui.label(
+                                        RichText::new(&item.file_name)
+                                            .size(11.5)
+                                            .monospace()
+                                            .color(palette::TEXT_SECONDARY),
+                                    );
+                                    ui.label(
+                                        RichText::new(&item.phase)
+                                            .size(11.5)
+                                            .color(palette::TEXT_SECONDARY),
+                                    );
+                                    ui.label(
+                                        RichText::new(&item.profile)
+                                            .size(11.5)
+                                            .color(palette::TEXT_MUTED),
+                                    );
+                                    ui.label(
+                                        RichText::new(format_bytes(item.bytes))
+                                            .size(11.5)
+                                            .color(palette::TEXT_PRIMARY),
+                                    );
+
+                                    let sig_ok = item.sig_status.eq_ignore_ascii_case("Valid");
+                                    theme::status_pill(
+                                        ui,
+                                        &item.sig_status,
+                                        if sig_ok {
+                                            palette::SUCCESS
+                                        } else {
+                                            palette::WARNING
+                                        },
+                                    );
+
+                                    let sha_prefix: String = item.sha256.chars().take(16).collect();
+                                    ui.label(
+                                        RichText::new(format!("{sha_prefix}…"))
+                                            .size(11.0)
+                                            .monospace()
+                                            .color(palette::TEXT_MUTED),
+                                    )
+                                    .on_hover_text(&item.sha256);
+
+                                    ui.end_row();
+                                }
+                            });
+                    });
             }
         });
     }
 
     // -------------------------------------------------------------------------
-    // Tab 4: Updates & WIM/ESD Engine (wimlib + DISM)
+    // Tab 5: Updates & WIM/ESD Engine (wimlib + DISM)
     // -------------------------------------------------------------------------
     fn render_wim_engine_tab(&mut self, ui: &mut Ui) {
         let busy = self.active_job.is_some();
         let lang = self.lang();
 
         // 1. Fast ISO / WIM / ESD Inspector (<1s)
-        theme::hero_card_frame().show(ui, |ui| {
+        theme::full_width_card(ui, theme::hero_card_frame(), |ui| {
             theme::section_header(
                 ui,
                 self.t(
@@ -2169,14 +3227,41 @@ impl DarkSkullStudioApp {
                 )),
             );
 
+            let mut inspect_clicked = false;
             ui.horizontal(|ui| {
+                let avail_w = ui.available_width();
+                let gap = ui.spacing().item_spacing.x;
+                let browse_lbl = self.t("Arquivo…", "Browse…");
+                let inspecting = self.inspect_rx.is_some();
+                let inspect_lbl = if inspecting {
+                    self.t("Lendo…", "Reading…")
+                } else {
+                    self.t("Inspecionar (<1s)", "Inspect (<1s)")
+                };
+                let browse_galley = ui.painter().layout_no_wrap(
+                    browse_lbl.to_owned(),
+                    egui::FontId::proportional(12.5),
+                    Color32::PLACEHOLDER,
+                );
+                let inspect_galley = ui.painter().layout_no_wrap(
+                    inspect_lbl.to_owned(),
+                    egui::FontId::proportional(12.5),
+                    Color32::PLACEHOLDER,
+                );
+                let browse_w = (browse_galley.size().x + 28.0).max(72.0);
+                let inspect_w = (inspect_galley.size().x + 28.0).max(96.0);
+                let input_outer_w = (avail_w - browse_w - inspect_w - gap * 2.0).max(160.0);
+                let input_inner_w = (input_outer_w - 20.0).max(24.0);
+
                 ui.add(
                     TextEdit::singleline(&mut self.inspect_path_buf)
-                        .desired_width((ui.available_width() - 230.0).max(160.0))
+                        .desired_width(input_inner_w)
+                        .min_size(vec2(input_outer_w, theme::CONTROL_HEIGHT))
+                        .margin(Margin::symmetric(10, 6))
                         .font(egui::TextStyle::Monospace),
                 );
 
-                if theme::secondary_button(ui, self.t("Arquivo…", "Browse…")).clicked() {
+                if theme::secondary_button(ui, browse_lbl).clicked() {
                     if let Some(p) = rfd::FileDialog::new()
                         .add_filter("Windows ISO / WIM / ESD", &["iso", "wim", "esd"])
                         .pick_file()
@@ -2185,22 +3270,26 @@ impl DarkSkullStudioApp {
                     }
                 }
 
-                let inspecting = self.inspect_rx.is_some();
                 ui.add_enabled_ui(!inspecting, |ui| {
-                    let lbl = if inspecting {
-                        self.t("Lendo…", "Reading…")
-                    } else {
-                        self.t("Inspecionar (<1s)", "Inspect (<1s)")
-                    };
-                    if theme::accent_button(ui, lbl).clicked() {
-                        self.trigger_inspect();
+                    if theme::accent_button(ui, inspect_lbl).clicked() {
+                        inspect_clicked = true;
                     }
                 });
             });
+            if inspect_clicked {
+                self.trigger_inspect();
+            }
 
             if let Some(err) = &self.inspect_error {
                 ui.add_space(6.0);
-                ui.label(RichText::new(err).color(palette::DANGER_BRIGHT).size(12.0));
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(err)
+                            .color(palette::DANGER_BRIGHT)
+                            .size(12.0),
+                    )
+                    .wrap(),
+                );
             }
 
             if let Some(summary) = &self.inspected_wim {
@@ -2208,12 +3297,20 @@ impl DarkSkullStudioApp {
                 ui.horizontal_wrapped(|ui| {
                     theme::status_pill(
                         ui,
-                        &format!("{} {}", self.t("Compressão:", "Compression:"), summary.compression),
+                        &format!(
+                            "{} {}",
+                            self.t("Compressão:", "Compression:"),
+                            summary.compression
+                        ),
                         palette::ACCENT_VIOLET,
                     );
                     theme::status_pill(
                         ui,
-                        &format!("{} {}", self.t("Arquivo:", "File:"), format_bytes(summary.file_bytes)),
+                        &format!(
+                            "{} {}",
+                            self.t("Arquivo:", "File:"),
+                            format_bytes(summary.file_bytes)
+                        ),
                         palette::ACCENT_WINE_SOFT,
                     );
                     theme::status_pill(
@@ -2223,369 +3320,430 @@ impl DarkSkullStudioApp {
                     );
                 });
 
-                ui.add_space(6.0);
-                egui::Grid::new("wim_images_grid")
-                    .num_columns(5)
-                    .striped(true)
-                    .spacing([14.0, 6.0])
+                ui.add_space(8.0);
+                ScrollArea::horizontal()
+                    .auto_shrink([false, true])
                     .show(ui, |ui| {
-                        for h in [
-                            "Index",
-                            self.t("Nome", "Name"),
-                            "Build / Version",
-                            "Arch",
-                            self.t("Tamanho Expandido", "Expanded Size"),
-                        ] {
-                            ui.label(
-                                RichText::new(h)
-                                    .size(11.5)
-                                    .color(palette::ACCENT_WINE_SOFT)
-                                    .strong(),
-                            );
-                        }
-                        ui.end_row();
+                        egui::Grid::new("wim_images_grid")
+                            .num_columns(5)
+                            .striped(true)
+                            .spacing([14.0, 6.0])
+                            .show(ui, |ui| {
+                                for h in [
+                                    "Index",
+                                    self.t("Nome", "Name"),
+                                    "Build / Version",
+                                    "Arch",
+                                    self.t("Tamanho Expandido", "Expanded Size"),
+                                ] {
+                                    ui.label(
+                                        RichText::new(h)
+                                            .size(11.5)
+                                            .color(palette::ACCENT_WINE_SOFT)
+                                            .strong(),
+                                    );
+                                }
+                                ui.end_row();
 
-                        for img in &summary.images {
-                            ui.label(RichText::new(img.index.to_string()).strong().color(palette::TEXT_PRIMARY));
-                            ui.label(RichText::new(&img.name).color(palette::TEXT_PRIMARY))
-                                .on_hover_text(&img.description);
-                            ui.label(RichText::new(&img.version).monospace().color(palette::TEXT_SECONDARY));
-                            ui.label(RichText::new(&img.architecture).color(palette::TEXT_SECONDARY));
-                            ui.label(RichText::new(format_bytes(img.total_bytes)).color(palette::TEXT_PRIMARY));
-                            ui.end_row();
-                        }
+                                for img in &summary.images {
+                                    ui.label(
+                                        RichText::new(img.index.to_string())
+                                            .strong()
+                                            .color(palette::TEXT_PRIMARY),
+                                    );
+                                    ui.label(RichText::new(&img.name).color(palette::TEXT_PRIMARY))
+                                        .on_hover_text(&img.description);
+                                    ui.label(
+                                        RichText::new(&img.version)
+                                            .monospace()
+                                            .color(palette::TEXT_SECONDARY),
+                                    );
+                                    ui.label(
+                                        RichText::new(&img.architecture)
+                                            .color(palette::TEXT_SECONDARY),
+                                    );
+                                    ui.label(
+                                        RichText::new(format_bytes(img.total_bytes))
+                                            .color(palette::TEXT_PRIMARY),
+                                    );
+                                    ui.end_row();
+                                }
+                            });
                     });
             }
         });
 
-        ui.add_space(10.0);
+        ui.add_space(12.0);
 
-        ui.columns(2, |cols| {
-            // 2. Instant WIM Inject (~2s, No Mount!)
-            theme::card_frame().show(&mut cols[0], |ui| {
-                theme::section_header(
-                    ui,
-                    self.t(
-                        "Injeção Instantânea no WIM (~2s, Sem Montar!)",
-                        "Instant WIM Inject (~2s, No Mount!)",
-                    ),
-                    Some(self.t(
-                        "Executa wimlib-imagex update para injetar pastas em segundos.",
-                        "Runs wimlib-imagex update to inject folders into a WIM index in seconds.",
-                    )),
-                );
+        let mut left_job: Option<StudioJob> = None;
+        let mut right_job: Option<StudioJob> = None;
+        let browse_lbl = tr(lang, "Abrir", "Browse");
+        let save_as_lbl = tr(lang, "Salvar como", "Save as");
+        let label_w = 104.0;
 
-                egui::Grid::new("wim_inject_grid")
-                    .num_columns(3)
-                    .spacing([6.0, 6.0])
-                    .show(ui, |ui| {
-                        let browse_lbl = tr(lang, "Abrir", "Browse");
-                        let _ = path_picker_row(
-                            ui,
-                            "WIM",
-                            &mut self.inject_wim_path,
-                            false,
-                            browse_lbl,
-                        );
-                        ui.end_row();
-
-                        ui.label(RichText::new("Index").size(12.0).color(palette::TEXT_SECONDARY));
-                        ui.add(egui::DragValue::new(&mut self.inject_index).range(1..=32));
-                        ui.label("");
-                        ui.end_row();
-
-                        let _ = path_picker_row(
-                            ui,
-                            tr(lang, "Pasta Origem", "Source Dir"),
-                            &mut self.inject_src_dir,
-                            true,
-                            browse_lbl,
-                        );
-                        ui.end_row();
-
-                        ui.label(RichText::new(tr(lang, "Destino WIM", "Dest in WIM")).size(12.0).color(palette::TEXT_SECONDARY));
-                        ui.add(
-                            TextEdit::singleline(&mut self.inject_dest_in_wim)
-                                .desired_width(210.0)
-                                .font(egui::TextStyle::Monospace),
-                        );
-                        ui.label("");
-                        ui.end_row();
-                    });
-
-                ui.add_space(8.0);
-                ui.add_enabled_ui(!busy, |ui| {
-                    if theme::accent_button(
+        theme::responsive_two_columns(
+            ui,
+            940.0,
+            |left_ui| {
+                // 2. Instant WIM Inject (~2s, No Mount!)
+                theme::full_width_card(left_ui, theme::card_frame(), |ui| {
+                    theme::section_header(
                         ui,
-                        self.t("Injetar Pasta no WIM (~2s)", "Inject Directory (~2s)"),
-                    )
-                    .clicked()
-                    {
-                        self.start_job(
-                            StudioJob::WimInjectDir {
+                        tr(
+                            lang,
+                            "Injeção Instantânea no WIM (~2s, Sem Montar!)",
+                            "Instant WIM Inject (~2s, No Mount!)",
+                        ),
+                        Some(tr(
+                            lang,
+                            "Executa wimlib-imagex update para injetar pastas em segundos.",
+                            "Runs wimlib-imagex update to inject folders into a WIM index in seconds.",
+                        )),
+                    );
+
+                    let _ = pick_path_row(
+                        ui,
+                        "WIM",
+                        label_w,
+                        &mut self.inject_wim_path,
+                        PathPickKind::WimOrEsd,
+                        browse_lbl,
+                    );
+                    theme::labeled_control_row(ui, "Index", label_w, |ui| {
+                        ui.add(egui::DragValue::new(&mut self.inject_index).range(1..=32));
+                    });
+                    let _ = pick_path_row(
+                        ui,
+                        tr(lang, "Pasta Origem", "Source Dir"),
+                        label_w,
+                        &mut self.inject_src_dir,
+                        PathPickKind::Folder,
+                        browse_lbl,
+                    );
+                    theme::labeled_control_row(
+                        ui,
+                        tr(lang, "Destino WIM", "Dest in WIM"),
+                        label_w,
+                        |ui| {
+                            let input_outer_w = ui.available_width().max(160.0);
+                            let input_inner_w = (input_outer_w - 20.0).max(24.0);
+                            ui.add(
+                                TextEdit::singleline(&mut self.inject_dest_in_wim)
+                                    .desired_width(input_inner_w)
+                                    .min_size(vec2(input_outer_w, theme::CONTROL_HEIGHT))
+                                    .margin(Margin::symmetric(10, 6))
+                                    .font(egui::TextStyle::Monospace),
+                            );
+                        },
+                    );
+
+                    ui.add_space(8.0);
+                    ui.add_enabled_ui(!busy, |ui| {
+                        if theme::accent_button(
+                            ui,
+                            tr(lang, "Injetar Pasta no WIM (~2s)", "Inject Directory (~2s)"),
+                        )
+                        .clicked()
+                        {
+                            left_job = Some(StudioJob::WimInjectDir {
                                 wim_path: PathBuf::from(self.inject_wim_path.trim()),
                                 index: self.inject_index,
                                 src_dir: PathBuf::from(self.inject_src_dir.trim()),
                                 dest_in_wim: self.inject_dest_in_wim.trim().to_string(),
-                            },
-                            true,
-                        );
-                    }
-                });
-            });
-
-            // 3. Fast Multi-Threaded ESD Export (wimlib --solid)
-            theme::card_frame().show(&mut cols[1], |ui| {
-                theme::section_header(
-                    ui,
-                    self.t(
-                        "Exportação ESD Multithread (wimlib --solid)",
-                        "Fast Multi-Threaded ESD Export (wimlib --solid)",
-                    ),
-                    Some(self.t(
-                        "Compressão sólida LZMS acelerada por múltiplas threads (vs DISM 60 min).",
-                        "Multi-threaded LZMS solid compression (replaces slow 60-minute DISM export).",
-                    )),
-                );
-
-                egui::Grid::new("wim_export_grid")
-                    .num_columns(3)
-                    .spacing([6.0, 6.0])
-                    .show(ui, |ui| {
-                        let browse_lbl = tr(lang, "Abrir", "Browse");
-                        let _ = path_picker_row(
-                            ui,
-                            tr(lang, "WIM Origem", "Source WIM"),
-                            &mut self.export_wim_path,
-                            false,
-                            browse_lbl,
-                        );
-                        ui.end_row();
-
-                        ui.label(RichText::new("Index").size(12.0).color(palette::TEXT_SECONDARY));
-                        ui.add(egui::DragValue::new(&mut self.export_index).range(1..=32));
-                        ui.label("");
-                        ui.end_row();
-
-                        ui.label(RichText::new("Threads").size(12.0).color(palette::TEXT_SECONDARY));
-                        ui.add(egui::Slider::new(&mut self.cfg.features.wimlib_threads, 1..=32));
-                        ui.label("");
-                        ui.end_row();
-
-                        ui.label(RichText::new(self.t("Saída .esd", "Output .esd")).size(12.0).color(palette::TEXT_SECONDARY));
-                        ui.add(
-                            TextEdit::singleline(&mut self.export_out_esd)
-                                .desired_width(210.0)
-                                .font(egui::TextStyle::Monospace),
-                        );
-                        if theme::secondary_button(ui, self.t("Salvar como", "Save as")).clicked() {
-                            if let Some(p) = rfd::FileDialog::new()
-                                .add_filter("Windows ESD", &["esd"])
-                                .set_file_name("install.esd")
-                                .save_file()
-                            {
-                                self.export_out_esd = p.display().to_string();
-                            }
+                            });
                         }
-                        ui.end_row();
                     });
-
-                ui.add_space(8.0);
-                ui.add_enabled_ui(!busy, |ui| {
-                    if theme::violet_button(
+                });
+            },
+            |right_ui| {
+                // 3. Fast Multi-Threaded ESD Export (wimlib --solid)
+                theme::full_width_card(right_ui, theme::card_frame(), |ui| {
+                    theme::section_header(
                         ui,
-                        self.t("Exportar ESD (--solid)", "Export Solid ESD (--solid)"),
-                    )
-                    .clicked()
-                    {
-                        self.start_job(
-                            StudioJob::WimExportEsd {
+                        tr(
+                            lang,
+                            "Exportação ESD Multithread (wimlib --solid)",
+                            "Fast Multi-Threaded ESD Export (wimlib --solid)",
+                        ),
+                        Some(tr(
+                            lang,
+                            "Compressão sólida LZMS acelerada por múltiplas threads (vs DISM 60 min).",
+                            "Multi-threaded LZMS solid compression (replaces slow 60-minute DISM export).",
+                        )),
+                    );
+
+                    let _ = pick_path_row(
+                        ui,
+                        tr(lang, "WIM Origem", "Source WIM"),
+                        label_w,
+                        &mut self.export_wim_path,
+                        PathPickKind::WimOrEsd,
+                        browse_lbl,
+                    );
+                    theme::labeled_control_row(ui, "Index", label_w, |ui| {
+                        ui.add(egui::DragValue::new(&mut self.export_index).range(1..=32));
+                    });
+                    theme::labeled_control_row(ui, "Threads", label_w, |ui| {
+                        ui.add(egui::Slider::new(
+                            &mut self.cfg.features.wimlib_threads,
+                            1..=32,
+                        ));
+                    });
+                    let _ = pick_path_row(
+                        ui,
+                        tr(lang, "Saída .esd", "Output .esd"),
+                        label_w,
+                        &mut self.export_out_esd,
+                        PathPickKind::SaveEsd,
+                        save_as_lbl,
+                    );
+
+                    ui.add_space(8.0);
+                    ui.add_enabled_ui(!busy, |ui| {
+                        if theme::violet_button(
+                            ui,
+                            tr(lang, "Exportar ESD (--solid)", "Export Solid ESD (--solid)"),
+                        )
+                        .clicked()
+                        {
+                            right_job = Some(StudioJob::WimExportEsd {
                                 wim_path: PathBuf::from(self.export_wim_path.trim()),
                                 index: self.export_index,
                                 out_esd: PathBuf::from(self.export_out_esd.trim()),
-                            },
-                            true,
-                        );
-                    }
+                            });
+                        }
+                    });
                 });
-            });
-        });
+            },
+        );
 
-        ui.add_space(10.0);
+        if let Some(job) = left_job.or(right_job) {
+            self.start_job(job, true);
+        }
+
+        ui.add_space(12.0);
 
         // 4. Staged Offline Updates Summary (Updates\)
-        theme::card_frame().show(ui, |ui| {
+        theme::full_width_card(ui, theme::card_frame(), |ui| {
+            let mut refresh_updates = false;
             ui.horizontal(|ui| {
-                theme::section_header(
-                    ui,
-                    self.t("Updates Offline Detectados (Updates\\)", "Staged Offline Updates (Updates\\)"),
-                    Some(self.t(
-                        "Pacotes LCU, .NET, Defender e WinGet encontrados no diretório de staging.",
-                        "LCU, .NET, Defender and WinGet packages detected in staging.",
-                    )),
+                let left_w = (ui.available_width() - 160.0).max(200.0);
+                ui.allocate_ui_with_layout(
+                    vec2(left_w, 0.0),
+                    Layout::top_down(Align::LEFT),
+                    |ui| {
+                        theme::section_header(
+                            ui,
+                            self.t(
+                                "Updates Offline Detectados (Updates\\)",
+                                "Staged Offline Updates (Updates\\)",
+                            ),
+                            Some(self.t(
+                                "Pacotes LCU, .NET, Defender e WinGet encontrados no diretório de staging.",
+                                "LCU, .NET, Defender and WinGet packages detected in staging.",
+                            )),
+                        );
+                    },
                 );
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.with_layout(Layout::right_to_left(Align::TOP), |ui| {
                     if theme::secondary_button(ui, self.t("Atualizar Lista", "Refresh")).clicked() {
-                        self.refresh_staged_updates();
+                        refresh_updates = true;
                     }
                 });
             });
+            if refresh_updates {
+                self.refresh_staged_updates();
+            }
 
             if self.staged_updates.is_empty() {
-                ui.label(
-                    RichText::new(format!(
-                        "{}: {}",
-                        self.t("Nenhum pacote detectado em", "No packages detected under"),
-                        self.cfg.updates_dir().display()
-                    ))
-                    .size(12.0)
-                    .color(palette::TEXT_MUTED),
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(format!(
+                            "{}: {}",
+                            self.t("Nenhum pacote detectado em", "No packages detected under"),
+                            self.cfg.updates_dir().display()
+                        ))
+                        .size(12.0)
+                        .color(palette::TEXT_MUTED),
+                    )
+                    .wrap(),
                 );
             } else {
-                egui::Grid::new("staged_updates_grid")
-                    .num_columns(3)
-                    .striped(true)
-                    .spacing([14.0, 5.0])
+                ScrollArea::horizontal()
+                    .auto_shrink([false, true])
                     .show(ui, |ui| {
-                        for h in [
-                            self.t("Categoria", "Category"),
-                            self.t("Arquivo Relativo", "Relative File"),
-                            self.t("Tamanho", "Size"),
-                        ] {
-                            ui.label(
-                                RichText::new(h)
-                                    .size(11.5)
-                                    .color(palette::ACCENT_WINE_SOFT)
-                                    .strong(),
-                            );
-                        }
-                        ui.end_row();
+                        egui::Grid::new("staged_updates_grid")
+                            .num_columns(3)
+                            .striped(true)
+                            .spacing([14.0, 5.0])
+                            .show(ui, |ui| {
+                                for h in [
+                                    self.t("Categoria", "Category"),
+                                    self.t("Arquivo Relativo", "Relative File"),
+                                    self.t("Tamanho", "Size"),
+                                ] {
+                                    ui.label(
+                                        RichText::new(h)
+                                            .size(11.5)
+                                            .color(palette::ACCENT_WINE_SOFT)
+                                            .strong(),
+                                    );
+                                }
+                                ui.end_row();
 
-                        for (rel, bytes) in &self.staged_updates {
-                            let cat = classify_update_category(rel);
-                            theme::status_pill(ui, cat, palette::ACCENT_VIOLET);
-                            ui.label(RichText::new(rel).monospace().size(11.5).color(palette::TEXT_PRIMARY));
-                            ui.label(RichText::new(format_bytes(*bytes)).size(11.5).color(palette::TEXT_SECONDARY));
-                            ui.end_row();
-                        }
+                                for (rel, bytes) in &self.staged_updates {
+                                    let cat = classify_update_category(rel);
+                                    theme::status_pill(ui, cat, palette::ACCENT_VIOLET);
+                                    ui.label(
+                                        RichText::new(rel)
+                                            .monospace()
+                                            .size(11.5)
+                                            .color(palette::TEXT_PRIMARY),
+                                    );
+                                    ui.label(
+                                        RichText::new(format_bytes(*bytes))
+                                            .size(11.5)
+                                            .color(palette::TEXT_SECONDARY),
+                                    );
+                                    ui.end_row();
+                                }
+                            });
                     });
             }
         });
     }
 
     // -------------------------------------------------------------------------
-    // Tab 5: Built-in Script & Config Editor (Strict BOM / CRLF)
+    // Tab 6: Built-in Script & Config Editor (Strict BOM / CRLF)
     // -------------------------------------------------------------------------
     fn render_script_editor_tab(&mut self, ui: &mut Ui) {
         let busy = self.active_job.is_some();
+        let avail_w = ui.available_width();
 
-        ui.columns(2, |cols| {
-            // Left column: Script catalog list
-            cols[0].set_max_width(340.0);
-            theme::card_frame().show(&mut cols[0], |ui| {
+        let render_catalog = |app: &mut Self, ui: &mut Ui| {
+            theme::full_width_card(ui, theme::card_frame(), |ui| {
+                let mut do_sync = false;
                 ui.horizontal(|ui| {
-                    theme::section_header(
-                        ui,
-                        self.t("Catálogo de Scripts", "Script Catalog"),
-                        Some(self.t("Regras BOM/CRLF ao vivo", "Live BOM/CRLF status")),
+                    let left_w = (ui.available_width() - 90.0).max(160.0);
+                    ui.allocate_ui_with_layout(
+                        vec2(left_w, 0.0),
+                        Layout::top_down(Align::LEFT),
+                        |ui| {
+                            theme::section_header(
+                                ui,
+                                app.t("Catálogo de Scripts", "Script Catalog"),
+                                Some(app.t("Regras BOM/CRLF ao vivo", "Live BOM/CRLF status")),
+                            );
+                        },
                     );
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if theme::secondary_button(ui, self.t("Sync", "Sync")).clicked() {
-                            self.sync_staging_now();
+                    ui.with_layout(Layout::right_to_left(Align::TOP), |ui| {
+                        if theme::secondary_button(ui, app.t("Sync", "Sync")).clicked() {
+                            do_sync = true;
                         }
                     });
                 });
+                if do_sync {
+                    app.sync_staging_now();
+                }
 
-                ScrollArea::vertical().max_height(560.0).show(ui, |ui| {
-                    for idx in 0..self.script_items.len() {
-                        let selected = idx == self.selected_script_idx;
-                        let item = &self.script_items[idx];
-                        let rule = if item.requires_bom {
-                            "BOM+CRLF"
-                        } else {
-                            "NoBOM+CRLF"
-                        };
-                        let (badge_txt, badge_col) = match item.state {
-                            ScriptEncodingState::Compliant => (rule, palette::SUCCESS),
-                            ScriptEncodingState::Missing => (
-                                self.t("Ausente", "Missing"),
-                                palette::TEXT_MUTED,
-                            ),
-                            ScriptEncodingState::NeedsBomFix => ("BOM!", palette::WARNING),
-                            ScriptEncodingState::NeedsLfFix => ("LF!", palette::WARNING),
-                            ScriptEncodingState::InvalidUtf8 => ("UTF8!", palette::DANGER_BRIGHT),
-                        };
-
-                        let bg = if selected {
-                            palette::BG_SELECTED
-                        } else {
-                            palette::BG_ELEVATED
-                        };
-                        let border = if selected {
-                            palette::ACCENT_WINE_BRIGHT
-                        } else {
-                            palette::BORDER_SUBTLE
-                        };
-
-                        let resp = Frame::new()
-                            .fill(bg)
-                            .stroke(Stroke::new(1.0, border))
-                            .corner_radius(CornerRadius::same(6))
-                            .inner_margin(Margin::symmetric(8, 6))
-                            .show(ui, |ui| {
-                                ui.horizontal(|ui| {
-                                    ui.vertical(|ui| {
-                                        ui.spacing_mut().item_spacing.y = 1.0;
-                                        let short_title = item
-                                            .label
-                                            .split(" (")
-                                            .next()
-                                            .unwrap_or(&item.label);
-                                        ui.label(
-                                            RichText::new(short_title)
-                                                .size(12.0)
-                                                .color(if selected {
-                                                    Color32::WHITE
-                                                } else {
-                                                    palette::TEXT_PRIMARY
-                                                })
-                                                .strong(),
-                                        );
-                                        if let Some(sub) = item.label.split(" (").nth(1) {
-                                            ui.label(
-                                                RichText::new(sub.trim_end_matches(')'))
-                                                    .size(10.5)
-                                                    .color(palette::TEXT_MUTED),
-                                            );
-                                        }
-                                    });
-                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                        theme::status_pill(ui, badge_txt, badge_col);
-                                    });
-                                });
-                            })
-                            .response
-                            .interact(egui::Sense::click())
-                            .on_hover_cursor(egui::CursorIcon::PointingHand);
-
-                        if resp.clicked() && idx != self.selected_script_idx {
-                            if self.editor_dirty {
-                                self.pending_switch_idx = Some(idx);
+                ScrollArea::vertical()
+                    .max_height(560.0)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        ui.set_min_width(ui.available_width().max(0.0));
+                        for idx in 0..app.script_items.len() {
+                            let selected = idx == app.selected_script_idx;
+                            let item = &app.script_items[idx];
+                            let rule = if item.requires_bom {
+                                "BOM+CRLF"
                             } else {
-                                self.selected_script_idx = idx;
-                                self.load_selected_script();
-                            }
-                        }
-                        ui.add_space(4.0);
-                    }
-                });
-            });
+                                "NoBOM+CRLF"
+                            };
+                            let (badge_txt, badge_col) = match item.state {
+                                ScriptEncodingState::Compliant => (rule, palette::SUCCESS),
+                                ScriptEncodingState::Missing => (
+                                    app.t("Ausente", "Missing"),
+                                    palette::TEXT_MUTED,
+                                ),
+                                ScriptEncodingState::NeedsBomFix => ("BOM!", palette::WARNING),
+                                ScriptEncodingState::NeedsLfFix => ("LF!", palette::WARNING),
+                                ScriptEncodingState::InvalidUtf8 => {
+                                    ("UTF8!", palette::DANGER_BRIGHT)
+                                }
+                            };
 
-            // Right column: Monospace editor
-            theme::card_frame().show(&mut cols[1], |ui| {
-                let selected_meta = self.script_items.get(self.selected_script_idx);
+                            let bg = if selected {
+                                palette::BG_SELECTED
+                            } else {
+                                palette::BG_ELEVATED
+                            };
+                            let border = if selected {
+                                palette::ACCENT_WINE_BRIGHT
+                            } else {
+                                palette::BORDER_SUBTLE
+                            };
+
+                            let resp = Frame::new()
+                                .fill(bg)
+                                .stroke(Stroke::new(1.0, border))
+                                .corner_radius(CornerRadius::same(6))
+                                .inner_margin(Margin::symmetric(8, 6))
+                                .show(ui, |ui| {
+                                    ui.set_min_width(ui.available_width().max(0.0));
+                                    ui.horizontal(|ui| {
+                                        ui.vertical(|ui| {
+                                            ui.spacing_mut().item_spacing.y = 1.0;
+                                            let short_title = item
+                                                .label
+                                                .split(" (")
+                                                .next()
+                                                .unwrap_or(&item.label);
+                                            ui.label(
+                                                RichText::new(short_title)
+                                                    .size(12.0)
+                                                    .color(if selected {
+                                                        Color32::WHITE
+                                                    } else {
+                                                        palette::TEXT_PRIMARY
+                                                    })
+                                                    .strong(),
+                                            );
+                                            if let Some(sub) = item.label.split(" (").nth(1) {
+                                                ui.label(
+                                                    RichText::new(sub.trim_end_matches(')'))
+                                                        .size(10.5)
+                                                        .color(palette::TEXT_MUTED),
+                                                );
+                                            }
+                                        });
+                                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                            theme::status_pill(ui, badge_txt, badge_col);
+                                        });
+                                    });
+                                })
+                                .response
+                                .interact(egui::Sense::click())
+                                .on_hover_cursor(egui::CursorIcon::PointingHand);
+
+                            if resp.clicked() && idx != app.selected_script_idx {
+                                if app.editor_dirty {
+                                    app.pending_switch_idx = Some(idx);
+                                } else {
+                                    app.selected_script_idx = idx;
+                                    app.load_selected_script();
+                                }
+                            }
+                            ui.add_space(4.0);
+                        }
+                    });
+            });
+        };
+
+        let render_editor = |app: &mut Self, ui: &mut Ui| {
+            theme::full_width_card(ui, theme::card_frame(), |ui| {
+                let selected_meta = app.script_items.get(app.selected_script_idx);
                 if let Some(item) = selected_meta {
-                    let dirty_mark = if self.editor_dirty { " *" } else { "" };
+                    let dirty_mark = if app.editor_dirty { " *" } else { "" };
                     let expected_rule = if item.requires_bom {
                         "UTF-8 BOM + CRLF (.ps1)"
                     } else {
@@ -2595,104 +3753,105 @@ impl DarkSkullStudioApp {
                     ui.horizontal_wrapped(|ui| {
                         ui.label(
                             RichText::new(format!("{}{}", item.label, dirty_mark))
-                                .size(14.0)
+                                .size(14.5)
                                 .color(palette::TEXT_PRIMARY)
                                 .strong(),
                         );
                         theme::status_pill(ui, expected_rule, palette::ACCENT_VIOLET);
-                        if !self.editor_file_exists {
+                        if !app.editor_file_exists {
                             theme::status_pill(
                                 ui,
-                                self.t("Novo arquivo ao salvar", "New file on save"),
+                                app.t("Novo arquivo ao salvar", "New file on save"),
                                 palette::WARNING,
                             );
                         }
                     });
-                    ui.label(
-                        RichText::new(item.path.display().to_string())
-                            .size(11.0)
-                            .monospace()
-                            .color(palette::TEXT_MUTED),
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(item.path.display().to_string())
+                                .size(11.0)
+                                .monospace()
+                                .color(palette::TEXT_MUTED),
+                        )
+                        .wrap(),
                     );
                 }
 
-                if let Some(target_idx) = self.pending_switch_idx {
+                if let Some(target_idx) = app.pending_switch_idx {
                     ui.add_space(6.0);
-                    Frame::new()
-                        .fill(palette::BG_SELECTED)
-                        .stroke(Stroke::new(1.0, palette::WARNING))
-                        .corner_radius(CornerRadius::same(6))
-                        .inner_margin(Margin::same(8))
-                        .show(ui, |ui| {
+                    theme::full_width_card(
+                        ui,
+                        Frame::new()
+                            .fill(palette::BG_SELECTED)
+                            .stroke(Stroke::new(1.0, palette::WARNING))
+                            .corner_radius(CornerRadius::same(6))
+                            .inner_margin(Margin::same(8)),
+                        |ui| {
                             ui.horizontal_wrapped(|ui| {
                                 ui.label(
-                                    RichText::new(self.t(
+                                    RichText::new(app.t(
                                         "Existem alterações não salvas. Descartar?",
                                         "Unsaved edits exist. Discard and switch?",
                                     ))
                                     .color(palette::WARNING)
                                     .size(12.0),
                                 );
-                                if theme::danger_button(ui, self.t("Descartar", "Discard")).clicked() {
-                                    self.selected_script_idx = target_idx;
-                                    self.load_selected_script();
+                                if theme::danger_button(ui, app.t("Descartar", "Discard"))
+                                    .clicked()
+                                {
+                                    app.selected_script_idx = target_idx;
+                                    app.load_selected_script();
                                 }
-                                if theme::secondary_button(ui, self.t("Cancelar", "Cancel")).clicked() {
-                                    self.pending_switch_idx = None;
+                                if theme::secondary_button(ui, app.t("Cancelar", "Cancel"))
+                                    .clicked()
+                                {
+                                    app.pending_switch_idx = None;
                                 }
                             });
-                        });
+                        },
+                    );
                 }
 
                 ui.add_space(6.0);
+                let mut save_clicked = false;
+                let mut reload_clicked = false;
+                let mut save_patch_clicked = false;
                 ui.horizontal_wrapped(|ui| {
                     if theme::accent_button(
                         ui,
-                        self.t("Salvar (BOM/CRLF estrito)", "Save (Strict BOM/CRLF)"),
+                        app.t("Salvar (BOM/CRLF estrito)", "Save (Strict BOM/CRLF)"),
                     )
                     .clicked()
                     {
-                        match self.save_selected_script() {
-                            Ok(p) => {
-                                self.status_banner = Some((
-                                    true,
-                                    format!(
-                                        "{}: {}",
-                                        self.t("Salvo com BOM/CRLF estrito em", "Saved strictly to"),
-                                        p.display()
-                                    ),
-                                ));
-                            }
-                            Err(e) => self.status_banner = Some((false, e)),
-                        }
+                        save_clicked = true;
                     }
 
-                    if theme::secondary_button(ui, self.t("Recarregar", "Reload")).clicked() {
-                        self.load_selected_script();
+                    if theme::secondary_button(ui, app.t("Recarregar", "Reload")).clicked() {
+                        reload_clicked = true;
                     }
 
                     ui.add_enabled_ui(!busy, |ui| {
                         if theme::violet_button(
                             ui,
-                            self.t(
+                            app.t(
                                 "Salvar & Fast Patch ISO (~45s)",
                                 "Save & Fast Patch ISO (~45s)",
                             ),
                         )
                         .clicked()
                         {
-                            self.save_script_and_fast_patch();
+                            save_patch_clicked = true;
                         }
                     });
 
-                    let line_count = self.editor_text.lines().count().max(1);
+                    let line_count = app.editor_text.lines().count().max(1);
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.label(
                             RichText::new(format!(
                                 "{} {} • {} chars",
                                 line_count,
-                                self.t("linhas", "lines"),
-                                self.editor_text.len()
+                                app.t("linhas", "lines"),
+                                app.editor_text.len()
                             ))
                             .size(11.5)
                             .color(palette::TEXT_MUTED),
@@ -2700,108 +3859,179 @@ impl DarkSkullStudioApp {
                     });
                 });
 
-                ui.add_space(6.0);
-                ScrollArea::both().max_height(500.0).show(ui, |ui| {
-                    let resp = ui.add(
-                        TextEdit::multiline(&mut self.editor_text)
-                            .font(egui::TextStyle::Monospace)
-                            .code_editor()
-                            .desired_rows(28)
-                            .desired_width(f32::INFINITY),
-                    );
-                    if resp.changed() {
-                        self.editor_dirty = true;
+                if save_clicked {
+                    match app.save_selected_script() {
+                        Ok(p) => {
+                            app.status_banner = Some((
+                                true,
+                                format!(
+                                    "{}: {}",
+                                    app.t("Salvo com BOM/CRLF estrito em", "Saved strictly to"),
+                                    p.display()
+                                ),
+                            ));
+                        }
+                        Err(e) => app.status_banner = Some((false, e)),
                     }
-                });
+                }
+                if reload_clicked {
+                    app.load_selected_script();
+                }
+                if save_patch_clicked {
+                    app.save_script_and_fast_patch();
+                }
+
+                ui.add_space(6.0);
+                let editor_h = (ui.available_height() - 16.0).max(480.0);
+                let min_edit_w = ui.available_width().max(540.0);
+                ScrollArea::both()
+                    .max_height(editor_h)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        let resp = ui.add(
+                            TextEdit::multiline(&mut app.editor_text)
+                                .font(egui::TextStyle::Monospace)
+                                .code_editor()
+                                .desired_rows(28)
+                                .desired_width(min_edit_w),
+                        );
+                        if resp.changed() {
+                            app.editor_dirty = true;
+                        }
+                    });
             });
-        });
+        };
+
+        if avail_w >= 900.0 {
+            let left_w = 310.0;
+            let gap = ui.spacing().item_spacing.x;
+            let right_w = (avail_w - left_w - gap).max(320.0);
+            ui.horizontal_top(|ui| {
+                ui.allocate_ui_with_layout(
+                    vec2(left_w, 0.0),
+                    Layout::top_down(Align::LEFT),
+                    |ui| render_catalog(self, ui),
+                );
+                ui.allocate_ui_with_layout(
+                    vec2(right_w, 0.0),
+                    Layout::top_down(Align::LEFT),
+                    |ui| render_editor(self, ui),
+                );
+            });
+        } else {
+            render_catalog(self, ui);
+            ui.add_space(12.0);
+            render_editor(self, ui);
+        }
     }
 
     // -------------------------------------------------------------------------
-    // Tab 6: Preflight & DISM Rescue
+    // Tab 7: Preflight & DISM Rescue
     // -------------------------------------------------------------------------
     fn render_preflight_tab(&mut self, ui: &mut Ui) {
         let busy = self.active_job.is_some();
+        let lang = self.lang();
+        let mut left_job: Option<(StudioJob, bool)> = None;
+        let mut right_job: Option<(StudioJob, bool)> = None;
 
-        ui.columns(2, |cols| {
-            // Preflight Card
-            theme::card_frame().show(&mut cols[0], |ui| {
-                theme::section_header(
-                    ui,
-                    self.t("Validação Preflight Dark Skull v3.4", "Dark Skull v3.4 Preflight"),
-                    Some(self.t(
-                        "Valida ferramentas, sintaxe PowerShell, UTF-8 BOM/CRLF, manifesto e limites Rufus 8 GB.",
-                        "Checks tools, PowerShell syntax, UTF-8 BOM/CRLF, manifest and Rufus 8 GB gate.",
-                    )),
-                );
-                ui.horizontal_wrapped(|ui| {
+        theme::responsive_two_columns(
+            ui,
+            900.0,
+            |left_ui| {
+                // Preflight Card
+                theme::full_width_card(left_ui, theme::card_frame(), |ui| {
+                    theme::section_header(
+                        ui,
+                        tr(
+                            lang,
+                            "Validação Preflight Dark Skull v3.4",
+                            "Dark Skull v3.4 Preflight",
+                        ),
+                        Some(tr(
+                            lang,
+                            "Valida ferramentas, sintaxe PowerShell, UTF-8 BOM/CRLF, manifesto e limites Rufus 8 GB.",
+                            "Checks tools, PowerShell syntax, UTF-8 BOM/CRLF, manifest and Rufus 8 GB gate.",
+                        )),
+                    );
+                    ui.horizontal_wrapped(|ui| {
+                        ui.add_enabled_ui(!busy, |ui| {
+                            if theme::accent_button(
+                                ui,
+                                tr(lang, "Preflight Rápido", "Run Quick Preflight"),
+                            )
+                            .clicked()
+                            {
+                                left_job = Some((
+                                    StudioJob::RunPreflight {
+                                        verify_hashes: false,
+                                    },
+                                    false,
+                                ));
+                            }
+                            if theme::violet_button(
+                                ui,
+                                tr(
+                                    lang,
+                                    "Preflight Completo (+ SHA-256)",
+                                    "Run Full Preflight (+ SHA-256)",
+                                ),
+                            )
+                            .clicked()
+                            {
+                                left_job = Some((
+                                    StudioJob::RunPreflight {
+                                        verify_hashes: true,
+                                    },
+                                    false,
+                                ));
+                            }
+                        });
+                    });
+                });
+            },
+            |right_ui| {
+                // Emergency DISM Rescue Card
+                theme::full_width_card(right_ui, theme::hero_card_frame(), |ui| {
+                    theme::section_header(
+                        ui,
+                        tr(
+                            lang,
+                            "Resgate Emergencial: Mounts & Hives DISM",
+                            "Rescue Stale DISM Mounts & Hives",
+                        ),
+                        Some(tr(
+                            lang,
+                            "Descarta mounts travados, executa Cleanup-Mountpoints, descarrega hives W11Dark* e desmonta ISOs presas.",
+                            "Discards hung DISM mounts, runs Cleanup-Mountpoints, unloads W11Dark* hives and dismounts stuck ISOs.",
+                        )),
+                    );
                     ui.add_enabled_ui(!busy, |ui| {
-                        if theme::accent_button(
+                        if theme::danger_button(
                             ui,
-                            self.t("Preflight Rápido", "Run Quick Preflight"),
+                            tr(
+                                lang,
+                                "Executar Resgate DISM & Hives",
+                                "Rescue Stale DISM Mounts & Hives",
+                            ),
                         )
                         .clicked()
                         {
-                            self.sync_cfg_paths_from_buffers();
-                            self.start_job(
-                                StudioJob::RunPreflight {
-                                    verify_hashes: false,
-                                },
-                                false,
-                            );
-                        }
-                        if theme::violet_button(
-                            ui,
-                            self.t("Preflight Completo (+ SHA-256)", "Run Full Preflight (+ SHA-256)"),
-                        )
-                        .clicked()
-                        {
-                            self.sync_cfg_paths_from_buffers();
-                            self.start_job(
-                                StudioJob::RunPreflight {
-                                    verify_hashes: true,
-                                },
-                                false,
-                            );
+                            right_job = Some((StudioJob::RescueDism, true));
                         }
                     });
                 });
-            });
+            },
+        );
 
-            // Emergency DISM Rescue Card
-            theme::hero_card_frame().show(&mut cols[1], |ui| {
-                theme::section_header(
-                    ui,
-                    self.t(
-                        "Resgate Emergencial: Mounts & Hives DISM",
-                        "Rescue Stale DISM Mounts & Hives",
-                    ),
-                    Some(self.t(
-                        "Descarta mounts travados, executa Cleanup-Mountpoints, descarrega hives W11Dark* e desmonta ISOs presas.",
-                        "Discards hung DISM mounts, runs Cleanup-Mountpoints, unloads W11Dark* hives and dismounts stuck ISOs.",
-                    )),
-                );
-                ui.add_enabled_ui(!busy, |ui| {
-                    if theme::danger_button(
-                        ui,
-                        self.t(
-                            "Executar Resgate DISM & Hives",
-                            "Rescue Stale DISM Mounts & Hives",
-                        ),
-                    )
-                    .clicked()
-                    {
-                        self.sync_cfg_paths_from_buffers();
-                        self.start_job(StudioJob::RescueDism, true);
-                    }
-                });
-            });
-        });
+        if let Some((job, switch_console)) = left_job.or(right_job) {
+            self.sync_cfg_paths_from_buffers();
+            self.start_job(job, switch_console);
+        }
 
-        ui.add_space(10.0);
+        ui.add_space(12.0);
 
         // Checklist Results Table
-        theme::card_frame().show(ui, |ui| {
+        theme::full_width_card(ui, theme::card_frame(), |ui| {
             theme::section_header(
                 ui,
                 self.t("Checklist de Verificação", "Preflight Checklist Results"),
@@ -2861,21 +4091,22 @@ impl DarkSkullStudioApp {
                         },
                     );
 
-                    let (iso_label, iso_col) = match (report.target_iso_bytes, report.target_iso_fits_8gb) {
-                        (Some(bytes), Some(true)) => (
-                            format!("Target ISO: {} (< 7.30 GiB)", format_bytes(bytes)),
-                            palette::SUCCESS,
-                        ),
-                        (Some(bytes), Some(false)) => (
-                            format!("Target ISO: {} (>= 7.30 GiB)", format_bytes(bytes)),
-                            palette::DANGER_BRIGHT,
-                        ),
-                        _ => (
-                            self.t("Target ISO: Não gerada", "Target ISO: Not built")
-                                .to_string(),
-                            palette::TEXT_MUTED,
-                        ),
-                    };
+                    let (iso_label, iso_col) =
+                        match (report.target_iso_bytes, report.target_iso_fits_8gb) {
+                            (Some(bytes), Some(true)) => (
+                                format!("Target ISO: {} (< 7.30 GiB)", format_bytes(bytes)),
+                                palette::SUCCESS,
+                            ),
+                            (Some(bytes), Some(false)) => (
+                                format!("Target ISO: {} (>= 7.30 GiB)", format_bytes(bytes)),
+                                palette::DANGER_BRIGHT,
+                            ),
+                            _ => (
+                                self.t("Target ISO: Não gerada", "Target ISO: Not built")
+                                    .to_string(),
+                                palette::TEXT_MUTED,
+                            ),
+                        };
                     theme::status_pill(ui, &iso_label, iso_col);
 
                     theme::status_pill(
@@ -2916,58 +4147,74 @@ impl DarkSkullStudioApp {
                 });
 
                 ui.add_space(8.0);
-                ScrollArea::horizontal().show(ui, |ui| {
-                    egui::Grid::new("preflight_checks_grid")
-                        .num_columns(4)
-                        .striped(true)
-                        .spacing([12.0, 6.0])
-                        .show(ui, |ui| {
-                            for h in [
-                                self.t("Status", "Status"),
-                                self.t("Categoria", "Category"),
-                                self.t("Verificação", "Check"),
-                                self.t("Detalhes", "Details"),
-                            ] {
-                                ui.label(
-                                    RichText::new(h)
-                                        .size(11.5)
-                                        .color(palette::ACCENT_WINE_SOFT)
-                                        .strong(),
-                                );
-                            }
-                            ui.end_row();
-
-                            for item in &report.checks {
-                                theme::status_pill(
-                                    ui,
-                                    if item.passed { "PASS" } else { "FAIL" },
-                                    if item.passed {
-                                        palette::SUCCESS
-                                    } else {
-                                        palette::DANGER_BRIGHT
-                                    },
-                                );
-                                ui.label(RichText::new(&item.category).size(12.0).color(palette::TEXT_SECONDARY));
-                                ui.label(
-                                    RichText::new(&item.name)
-                                        .size(12.0)
-                                        .color(palette::TEXT_PRIMARY)
-                                        .strong(),
-                                );
-                                ui.label(
-                                    RichText::new(&item.detail)
-                                        .size(11.5)
-                                        .monospace()
-                                        .color(if item.passed {
-                                            palette::TEXT_MUTED
-                                        } else {
-                                            palette::ACCENT_WINE_SOFT
-                                        }),
-                                );
+                let detail_col_w = (ui.available_width() - 360.0).max(280.0);
+                ScrollArea::horizontal()
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        egui::Grid::new("preflight_checks_grid")
+                            .num_columns(4)
+                            .striped(true)
+                            .spacing([12.0, 6.0])
+                            .show(ui, |ui| {
+                                for h in [
+                                    self.t("Status", "Status"),
+                                    self.t("Categoria", "Category"),
+                                    self.t("Verificação", "Check"),
+                                    self.t("Detalhes", "Details"),
+                                ] {
+                                    ui.label(
+                                        RichText::new(h)
+                                            .size(11.5)
+                                            .color(palette::ACCENT_WINE_SOFT)
+                                            .strong(),
+                                    );
+                                }
                                 ui.end_row();
-                            }
-                        });
-                });
+
+                                for item in &report.checks {
+                                    theme::status_pill(
+                                        ui,
+                                        if item.passed { "PASS" } else { "FAIL" },
+                                        if item.passed {
+                                            palette::SUCCESS
+                                        } else {
+                                            palette::DANGER_BRIGHT
+                                        },
+                                    );
+                                    ui.label(
+                                        RichText::new(&item.category)
+                                            .size(12.0)
+                                            .color(palette::TEXT_SECONDARY),
+                                    );
+                                    ui.label(
+                                        RichText::new(&item.name)
+                                            .size(12.0)
+                                            .color(palette::TEXT_PRIMARY)
+                                            .strong(),
+                                    );
+                                    ui.allocate_ui_with_layout(
+                                        vec2(detail_col_w, 0.0),
+                                        Layout::top_down(Align::LEFT),
+                                        |ui| {
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(&item.detail)
+                                                        .size(11.5)
+                                                        .monospace()
+                                                        .color(if item.passed {
+                                                            palette::TEXT_MUTED
+                                                        } else {
+                                                            palette::ACCENT_WINE_SOFT
+                                                        }),
+                                                )
+                                                .wrap(),
+                                            );
+                                        },
+                                    );
+                                    ui.end_row();
+                                }
+                            });
+                    });
 
                 if !report.staged_updates.is_empty() {
                     ui.add_space(10.0);
@@ -2981,46 +4228,48 @@ impl DarkSkullStudioApp {
                         .strong(),
                     );
                     ui.add_space(4.0);
-                    ScrollArea::horizontal().show(ui, |ui| {
-                        egui::Grid::new("preflight_staged_updates_grid")
-                            .num_columns(3)
-                            .striped(true)
-                            .spacing([12.0, 5.0])
-                            .show(ui, |ui| {
-                                for h in [
-                                    self.t("Categoria", "Category"),
-                                    self.t("Arquivo", "File"),
-                                    self.t("Tamanho", "Size"),
-                                ] {
-                                    ui.label(
-                                        RichText::new(h)
-                                            .size(11.0)
-                                            .color(palette::ACCENT_WINE_SOFT)
-                                            .strong(),
-                                    );
-                                }
-                                ui.end_row();
-                                for (rel, bytes) in &report.staged_updates {
-                                    theme::status_pill(
-                                        ui,
-                                        classify_update_category(rel),
-                                        palette::ACCENT_VIOLET,
-                                    );
-                                    ui.label(
-                                        RichText::new(rel)
-                                            .size(11.5)
-                                            .monospace()
-                                            .color(palette::TEXT_PRIMARY),
-                                    );
-                                    ui.label(
-                                        RichText::new(format_bytes(*bytes))
-                                            .size(11.5)
-                                            .color(palette::TEXT_SECONDARY),
-                                    );
+                    ScrollArea::horizontal()
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            egui::Grid::new("preflight_staged_updates_grid")
+                                .num_columns(3)
+                                .striped(true)
+                                .spacing([12.0, 5.0])
+                                .show(ui, |ui| {
+                                    for h in [
+                                        self.t("Categoria", "Category"),
+                                        self.t("Arquivo", "File"),
+                                        self.t("Tamanho", "Size"),
+                                    ] {
+                                        ui.label(
+                                            RichText::new(h)
+                                                .size(11.0)
+                                                .color(palette::ACCENT_WINE_SOFT)
+                                                .strong(),
+                                        );
+                                    }
                                     ui.end_row();
-                                }
-                            });
-                    });
+                                    for (rel, bytes) in &report.staged_updates {
+                                        theme::status_pill(
+                                            ui,
+                                            classify_update_category(rel),
+                                            palette::ACCENT_VIOLET,
+                                        );
+                                        ui.label(
+                                            RichText::new(rel)
+                                                .size(11.5)
+                                                .monospace()
+                                                .color(palette::TEXT_PRIMARY),
+                                        );
+                                        ui.label(
+                                            RichText::new(format_bytes(*bytes))
+                                                .size(11.5)
+                                                .color(palette::TEXT_SECONDARY),
+                                        );
+                                        ui.end_row();
+                                    }
+                                });
+                        });
                 }
             } else if let PreflightTrigger::Running { verify_hashes } = self.preflight_trigger {
                 let mode = if verify_hashes { "SHA-256" } else { "Quick" };
@@ -3034,46 +4283,113 @@ impl DarkSkullStudioApp {
                     .color(palette::ACCENT_WINE_SOFT),
                 );
             } else {
-                ui.label(
-                    RichText::new(self.t(
-                        "Clique em \"Preflight Rápido\" ou \"Preflight Completo (+ SHA-256)\" para validar todo o ambiente.",
-                        "Click \"Run Quick Preflight\" or \"Run Full Preflight (+ SHA-256)\" to validate the workspace.",
-                    ))
-                    .size(12.5)
-                    .color(palette::TEXT_MUTED),
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(self.t(
+                            "Clique em \"Preflight Rápido\" ou \"Preflight Completo (+ SHA-256)\" para validar todo o ambiente.",
+                            "Click \"Run Quick Preflight\" or \"Run Full Preflight (+ SHA-256)\" to validate the workspace.",
+                        ))
+                        .size(12.5)
+                        .color(palette::TEXT_MUTED),
+                    )
+                    .wrap(),
                 );
             }
         });
     }
 
     // -------------------------------------------------------------------------
-    // Tab 7: Live Console & Logs
+    // Tab 8: Live Console & Logs
     // -------------------------------------------------------------------------
     fn render_console_tab(&mut self, ui: &mut Ui) {
         let lang = self.lang();
         if let Some(summary) = &self.last_summary {
             self.render_job_summary_banner(ui, summary);
-            ui.add_space(10.0);
+            ui.add_space(12.0);
         }
 
-        theme::card_frame().show(ui, |ui| {
+        theme::full_width_card(ui, theme::card_frame(), |ui| {
             let elapsed = self
                 .job_started_at
                 .map(|t| t.elapsed().as_secs_f64())
                 .unwrap_or(0.0);
 
-            ui.horizontal_wrapped(|ui| {
+            let console_subtitle = if self.active_job.is_some() {
+                format!("{} • {:.1}s", self.job_stage, elapsed)
+            } else {
+                format!("{} {}", self.logs.len(), self.t("linhas", "entries"))
+            };
+            let right_reserve = if self.active_job.is_some() { 430.0 } else { 300.0 };
+            if ui.available_width() >= right_reserve + 220.0 {
+                let left_w = (ui.available_width() - right_reserve).max(200.0);
+                ui.horizontal(|ui| {
+                    ui.allocate_ui_with_layout(
+                        vec2(left_w, 0.0),
+                        Layout::top_down(Align::LEFT),
+                        |ui| {
+                            theme::section_header(
+                                ui,
+                                self.t("Stream de Console", "Live Job Console"),
+                                Some(&console_subtitle),
+                            );
+                        },
+                    );
+
+                    ui.with_layout(Layout::right_to_left(Align::TOP), |ui| {
+                        if let Some(handle) = &self.active_job {
+                            if theme::danger_button(
+                                ui,
+                                self.t("Cancelar Job", "Cancel Active Job"),
+                            )
+                            .clicked()
+                            {
+                                cancel_job(handle);
+                            }
+                        }
+
+                        if theme::secondary_button(ui, self.t("Limpar", "Clear")).clicked() {
+                            self.logs.clear();
+                        }
+
+                        if theme::secondary_button(ui, self.t("Copiar Log", "Copy Log")).clicked()
+                        {
+                            let full = self
+                                .logs
+                                .iter()
+                                .map(|l| {
+                                    format!(
+                                        "[{}] [{}] {}",
+                                        l.timestamp,
+                                        log_level_tag(l.level),
+                                        l.message
+                                    )
+                                })
+                                .collect::<Vec<_>>()
+                                .join("\r\n");
+                            ui.ctx().copy_text(full);
+                            self.status_banner = Some((
+                                true,
+                                self.t(
+                                    "Log copiado para a área de transferência.",
+                                    "Copied full log to clipboard.",
+                                )
+                                .to_string(),
+                            ));
+                        }
+
+                        ui.checkbox(
+                            &mut self.auto_scroll_logs,
+                            tr(lang, "Auto-rolar", "Auto-scroll"),
+                        );
+                    });
+                });
+            } else {
                 theme::section_header(
                     ui,
                     self.t("Stream de Console", "Live Job Console"),
-                    Some(&if self.active_job.is_some() {
-                        format!("{} • {:.1}s", self.job_stage, elapsed)
-                    } else {
-                        format!("{} {}", self.logs.len(), self.t("linhas", "entries"))
-                    }),
+                    Some(&console_subtitle),
                 );
-
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.horizontal_wrapped(|ui| {
                     if let Some(handle) = &self.active_job {
                         if theme::danger_button(ui, self.t("Cancelar Job", "Cancel Active Job"))
                             .clicked()
@@ -3081,11 +4397,9 @@ impl DarkSkullStudioApp {
                             cancel_job(handle);
                         }
                     }
-
                     if theme::secondary_button(ui, self.t("Limpar", "Clear")).clicked() {
                         self.logs.clear();
                     }
-
                     if theme::secondary_button(ui, self.t("Copiar Log", "Copy Log")).clicked() {
                         let full = self
                             .logs
@@ -3110,13 +4424,12 @@ impl DarkSkullStudioApp {
                             .to_string(),
                         ));
                     }
-
                     ui.checkbox(
                         &mut self.auto_scroll_logs,
                         tr(lang, "Auto-rolar", "Auto-scroll"),
                     );
                 });
-            });
+            }
 
             if self.active_job.is_some() {
                 ui.add_space(6.0);
@@ -3134,17 +4447,21 @@ impl DarkSkullStudioApp {
             }
 
             ui.add_space(8.0);
-            Frame::new()
-                .fill(palette::BG_INPUT)
-                .stroke(Stroke::new(1.0, palette::BORDER_SUBTLE))
-                .corner_radius(CornerRadius::same(8))
-                .inner_margin(Margin::same(10))
-                .show(ui, |ui| {
+            let console_h = (ui.available_height() - 24.0).max(400.0);
+            theme::full_width_card(
+                ui,
+                Frame::new()
+                    .fill(palette::BG_INPUT)
+                    .stroke(Stroke::new(1.0, palette::BORDER_SUBTLE))
+                    .corner_radius(CornerRadius::same(8))
+                    .inner_margin(Margin::same(10)),
+                |ui| {
                     ScrollArea::both()
-                        .max_height(480.0)
+                        .max_height(console_h)
+                        .auto_shrink([false, false])
                         .stick_to_bottom(self.auto_scroll_logs)
                         .show(ui, |ui| {
-                            ui.set_min_width(ui.available_width());
+                            ui.set_min_width(ui.available_width().max(0.0));
                             for entry in &self.logs {
                                 let (lvl_tag, col) = match entry.level {
                                     LogLevel::Info => ("INFO", palette::TEXT_SECONDARY),
@@ -3182,7 +4499,8 @@ impl DarkSkullStudioApp {
                                 });
                             }
                         });
-                });
+                },
+            );
         });
     }
 
@@ -3193,12 +4511,14 @@ impl DarkSkullStudioApp {
             palette::DANGER_BRIGHT
         };
 
-        Frame::new()
-            .fill(palette::BG_SURFACE)
-            .stroke(Stroke::new(1.0, accent))
-            .corner_radius(CornerRadius::same(8))
-            .inner_margin(Margin::same(12))
-            .show(ui, |ui| {
+        theme::full_width_card(
+            ui,
+            Frame::new()
+                .fill(palette::BG_SURFACE)
+                .stroke(Stroke::new(1.0, accent))
+                .corner_radius(CornerRadius::same(8))
+                .inner_margin(Margin::same(14)),
+            |ui| {
                 ui.horizontal_wrapped(|ui| {
                     theme::status_pill(
                         ui,
@@ -3240,22 +4560,28 @@ impl DarkSkullStudioApp {
                 });
 
                 ui.add_space(4.0);
-                ui.label(
-                    RichText::new(&summary.message)
-                        .size(12.0)
-                        .color(palette::TEXT_SECONDARY),
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(&summary.message)
+                            .size(12.0)
+                            .color(palette::TEXT_SECONDARY),
+                    )
+                    .wrap(),
                 );
 
                 if let Some(iso) = &summary.output_iso {
-                    ui.label(
-                        RichText::new(format!("ISO: {}", iso.display()))
-                            .monospace()
-                            .size(11.5)
-                            .color(palette::TEXT_PRIMARY),
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(format!("ISO: {}", iso.display()))
+                                .monospace()
+                                .size(11.5)
+                                .color(palette::TEXT_PRIMARY),
+                        )
+                        .wrap(),
                     );
                 }
                 if let Some(sha) = &summary.output_sha256 {
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         ui.label(
                             RichText::new(format!("SHA-256: {sha}"))
                                 .monospace()
@@ -3269,7 +4595,8 @@ impl DarkSkullStudioApp {
                         }
                     });
                 }
-            });
+            },
+        );
     }
 }
 
@@ -3277,7 +4604,10 @@ impl eframe::App for DarkSkullStudioApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_background_events();
 
-        if self.active_job.is_some() || self.inspect_rx.is_some() {
+        if self.active_job.is_some()
+            || self.inspect_rx.is_some()
+            || self.usb_scan_rx.is_some()
+        {
             ctx.request_repaint_after(Duration::from_millis(100));
         }
 
@@ -3291,20 +4621,24 @@ impl eframe::App for DarkSkullStudioApp {
             )
             .show(ctx, |ui| {
                 self.render_top_bar(ui);
-                ui.add_space(10.0);
+                ui.add_space(12.0);
 
-                ScrollArea::vertical().show(ui, |ui| {
-                    match self.active_tab {
-                        StudioTab::Dashboard => self.render_dashboard_tab(ui),
-                        StudioTab::Tweaks => self.render_tweaks_tab(ui),
-                        StudioTab::Payloads => self.render_payloads_tab(ui),
-                        StudioTab::WimEngine => self.render_wim_engine_tab(ui),
-                        StudioTab::ScriptEditor => self.render_script_editor_tab(ui),
-                        StudioTab::Preflight => self.render_preflight_tab(ui),
-                        StudioTab::Console => self.render_console_tab(ui),
-                    }
-                    ui.add_space(12.0);
-                });
+                ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.set_min_width(ui.available_width().max(0.0));
+                        match self.active_tab {
+                            StudioTab::Dashboard => self.render_dashboard_tab(ui),
+                            StudioTab::UsbRufus => self.render_usb_rufus_tab(ui),
+                            StudioTab::Tweaks => self.render_tweaks_tab(ui),
+                            StudioTab::Payloads => self.render_payloads_tab(ui),
+                            StudioTab::WimEngine => self.render_wim_engine_tab(ui),
+                            StudioTab::ScriptEditor => self.render_script_editor_tab(ui),
+                            StudioTab::Preflight => self.render_preflight_tab(ui),
+                            StudioTab::Console => self.render_console_tab(ui),
+                        }
+                        ui.add_space(12.0);
+                    });
             });
     }
 }
@@ -3333,50 +4667,39 @@ fn iso_file_size(path: &Path) -> Option<u64> {
         .map(|m| m.len())
 }
 
-fn path_picker_row(
+fn pick_path_row(
     ui: &mut Ui,
     label: &str,
+    label_w: f32,
     buf: &mut String,
-    pick_folder: bool,
+    kind: PathPickKind,
     btn_text: &str,
 ) -> bool {
-    let mut changed = false;
-    ui.label(
-        RichText::new(label)
-            .size(12.5)
-            .color(palette::TEXT_SECONDARY)
-            .strong(),
-    );
-    let resp = ui.add(
-        TextEdit::singleline(buf)
-            .desired_width(480.0)
-            .font(egui::TextStyle::Monospace),
-    );
-    if resp.changed() {
-        changed = true;
-    }
-    if theme::secondary_button(ui, btn_text).clicked() {
-        let picked = if pick_folder {
-            rfd::FileDialog::new().pick_folder()
-        } else {
-            rfd::FileDialog::new()
+    let before = buf.clone();
+    if theme::path_picker_row(ui, label, label_w, buf, btn_text) {
+        let picked = match kind {
+            PathPickKind::Folder => rfd::FileDialog::new().pick_folder(),
+            PathPickKind::Iso => rfd::FileDialog::new()
                 .add_filter("Windows ISO", &["iso"])
-                .add_filter("WIM / ESD", &["wim", "esd"])
-                .pick_file()
+                .pick_file(),
+            PathPickKind::WimOrEsd => rfd::FileDialog::new()
+                .add_filter("Windows WIM / ESD / ISO", &["wim", "esd", "iso"])
+                .pick_file(),
+            PathPickKind::SaveEsd => rfd::FileDialog::new()
+                .add_filter("Windows ESD", &["esd"])
+                .set_file_name("install.esd")
+                .save_file(),
         };
         if let Some(path) = picked {
             *buf = path.display().to_string();
-            changed = true;
         }
     }
-    changed
+    *buf != before
 }
 
 fn toggle_row(ui: &mut Ui, value: &mut bool, label: &str, key_hint: &str) {
-    ui.horizontal(|ui| {
-        ui.checkbox(value, label)
-            .on_hover_text(format!("FeatureToggles::{key_hint}"));
-    });
+    ui.checkbox(value, label)
+        .on_hover_text(format!("FeatureToggles::{key_hint}"));
 }
 
 fn inspect_script_encoding(path: &Path, requires_bom: bool) -> ScriptEncodingState {
@@ -3665,5 +4988,174 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn all_eight_tabs_render_cleanly_at_980x660_and_1280x820() {
+        let ctx = egui::Context::default();
+        theme::install_windows_fonts(&ctx);
+        theme::apply_obsidian_theme(&ctx);
+
+        let mut app = DarkSkullStudioApp::new_with_ctx(&ctx);
+        assert!(app.brand_icon_tex.is_some());
+        assert!(app.catalog_assets.iter().any(|a| a.id == "rufus_portable"));
+
+        app.usb_scanned_once = true;
+        app.usb_drives = vec![
+            UsbDriveInfo {
+                disk_number: 0,
+                friendly_name: "NVMe SSD System".to_string(),
+                size_bytes: 512 * 1024 * 1024 * 1024,
+                drive_letters: vec!["C:".to_string()],
+                bus_type: "NVMe".to_string(),
+                partition_style: "GPT".to_string(),
+                is_system: true,
+                is_boot: true,
+                meets_8gb_min: true,
+            },
+            UsbDriveInfo {
+                disk_number: 2,
+                friendly_name: "SanDisk Ultra USB 3.0".to_string(),
+                size_bytes: 16 * 1024 * 1024 * 1024,
+                drive_letters: vec!["E:".to_string()],
+                bus_type: "USB".to_string(),
+                partition_style: "GPT".to_string(),
+                is_system: false,
+                is_boot: false,
+                meets_8gb_min: true,
+            },
+        ];
+        app.selected_usb_disk = Some(2);
+
+        let tabs = [
+            StudioTab::Dashboard,
+            StudioTab::UsbRufus,
+            StudioTab::Tweaks,
+            StudioTab::Payloads,
+            StudioTab::WimEngine,
+            StudioTab::ScriptEditor,
+            StudioTab::Preflight,
+            StudioTab::Console,
+        ];
+
+        let mut layout_issues = Vec::new();
+        for lang in [Language::PtBr, Language::En] {
+            app.cfg.language = lang;
+            for (w, h) in [(980.0_f32, 660.0_f32), (1280.0_f32, 820.0_f32)] {
+                for tab in tabs {
+                    app.active_tab = tab;
+                    let mut observed_min_w = 0.0_f32;
+                    let mut observed_avail_w = 0.0_f32;
+                    for _ in 0..2 {
+                        let raw = egui::RawInput {
+                            screen_rect: Some(egui::Rect::from_min_size(
+                                egui::Pos2::ZERO,
+                                vec2(w, h),
+                            )),
+                            ..Default::default()
+                        };
+                        let _ = ctx.run(raw, |ctx| {
+                            app.poll_background_events();
+                            app.render_sidebar(ctx);
+                            egui::CentralPanel::default()
+                                .frame(
+                                    Frame::new()
+                                        .fill(palette::BG_VOID)
+                                        .inner_margin(Margin::symmetric(18, 14)),
+                                )
+                                .show(ctx, |ui| {
+                                    observed_avail_w = ui.available_width();
+                                    app.render_top_bar(ui);
+                                    ui.add_space(12.0);
+                                    ScrollArea::vertical()
+                                        .auto_shrink([false, false])
+                                        .show(ui, |ui| {
+                                            ui.set_min_width(ui.available_width().max(0.0));
+                                            match app.active_tab {
+                                                StudioTab::Dashboard => app.render_dashboard_tab(ui),
+                                                StudioTab::UsbRufus => app.render_usb_rufus_tab(ui),
+                                                StudioTab::Tweaks => app.render_tweaks_tab(ui),
+                                                StudioTab::Payloads => app.render_payloads_tab(ui),
+                                                StudioTab::WimEngine => app.render_wim_engine_tab(ui),
+                                                StudioTab::ScriptEditor => {
+                                                    app.render_script_editor_tab(ui)
+                                                }
+                                                StudioTab::Preflight => app.render_preflight_tab(ui),
+                                                StudioTab::Console => app.render_console_tab(ui),
+                                            }
+                                            observed_min_w = ui.min_rect().width();
+                                        });
+                                });
+                        });
+                    }
+                    if observed_min_w < observed_avail_w - 2.0
+                        || observed_min_w > observed_avail_w + 4.0
+                    {
+                        layout_issues.push(format!(
+                            "{tab:?} ({lang:?} @ {w}x{h}): min_w={observed_min_w:.1}, avail_w={observed_avail_w:.1}"
+                        ));
+                    }
+                }
+            }
+        }
+        assert!(
+            layout_issues.is_empty(),
+            "Layout width issues across tabs:\n{}",
+            layout_issues.join("\n")
+        );
+    }
+
+    #[test]
+    fn usb_iso_sync_and_rufus_status_refresh_on_job_finish() {
+        use std::sync::atomic::AtomicBool;
+        use std::sync::Arc;
+
+        let dir = std::env::temp_dir().join(format!("ds_ui_usb_sync_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+
+        let ctx = egui::Context::default();
+        let mut app = DarkSkullStudioApp::new_with_ctx(&ctx);
+        app.work_root_buf = dir.display().to_string();
+        app.target_iso_buf = dir.join("CustomTarget.iso").display().to_string();
+        app.refresh_workspace_data();
+        assert_eq!(app.usb_iso_path_buf, app.target_iso_buf);
+
+        // Clearing usb_iso_path_buf and reopening USB tab restores default target_iso
+        app.usb_iso_manual_override = true;
+        app.usb_iso_path_buf.clear();
+        app.open_usb_tab();
+        assert!(!app.usb_iso_manual_override);
+        assert_eq!(app.usb_iso_path_buf, app.target_iso_buf);
+
+        // Simulate DownloadCatalogAsset("rufus_portable") finishing and creating rufus-portable.exe
+        let rufus_exe = dir.join("rufus").join("rufus-portable.exe");
+        std::fs::create_dir_all(rufus_exe.parent().expect("parent")).expect("mkdir rufus");
+        std::fs::write(&rufus_exe, b"MZ-rufus").expect("write rufus stub");
+
+        let (tx, rx) = mpsc::channel();
+        tx.send(JobEvent::Finished(JobSummary {
+            job_name: "Download Asset: rufus_portable".to_string(),
+            success: true,
+            duration_secs: 0.2,
+            output_iso: None,
+            output_bytes: Some(8),
+            output_sha256: None,
+            fits_8gb_rufus: None,
+            message: "Rufus ready".to_string(),
+        }))
+        .expect("send finished");
+
+        app.active_job = Some(JobHandle {
+            rx,
+            cancel: Arc::new(AtomicBool::new(false)),
+            job_title: "Download Asset: rufus_portable".to_string(),
+        });
+        app.poll_background_events();
+
+        assert!(app.active_job.is_none());
+        assert_eq!(app.tools.rufus.as_deref(), Some(rufus_exe.as_path()));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

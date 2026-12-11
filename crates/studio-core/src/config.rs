@@ -52,11 +52,25 @@ pub struct JobSummary {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UsbDriveInfo {
+    pub disk_number: u32,
+    pub friendly_name: String,
+    pub size_bytes: u64,
+    pub drive_letters: Vec<String>,
+    pub bus_type: String,
+    pub partition_style: String,
+    pub is_system: bool,
+    pub is_boot: bool,
+    pub meets_8gb_min: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ToolPaths {
     pub dism: PathBuf,
     pub oscdimg: Option<PathBuf>,
     pub wimlib: Option<PathBuf>,
     pub vivetool: Option<PathBuf>,
+    pub rufus: Option<PathBuf>,
     pub curl: PathBuf,
     pub powershell: PathBuf,
 }
@@ -110,11 +124,23 @@ impl ToolPaths {
         ];
         let vivetool = vivetool_candidates.into_iter().find(|p| p.is_file());
 
+        let rufus_candidates = [
+            work_root.join("rufus").join("rufus-portable.exe"),
+            work_root.join("tools").join("rufus").join("rufus-portable.exe"),
+            work_root.join("rufus.exe"),
+            PathBuf::from(r"C:\Program Files\Rufus\rufus.exe"),
+        ];
+        let rufus = rufus_candidates
+            .into_iter()
+            .find(|p| p.is_file())
+            .or_else(|| find_on_path("rufus.exe"));
+
         Self {
             dism,
             oscdimg,
             wimlib,
             vivetool,
+            rufus,
             curl,
             powershell,
         }

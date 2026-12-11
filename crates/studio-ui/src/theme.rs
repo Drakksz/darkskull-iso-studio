@@ -1,7 +1,7 @@
 use egui::{
-    pos2, vec2, Color32, CornerRadius, CursorIcon, FontData, FontDefinitions, FontFamily, FontId,
-    Frame, Margin, Rect, Response, RichText, Sense, Shape, Stroke, StrokeKind, Style, TextStyle,
-    Ui, Visuals,
+    pos2, vec2, Align, Color32, CornerRadius, CursorIcon, FontData, FontDefinitions, FontFamily,
+    FontId, Frame, Layout, Margin, Rect, Response, RichText, Sense, Shape, Stroke, StrokeKind,
+    Style, TextStyle, Ui, Visuals,
 };
 use std::sync::Arc;
 
@@ -78,6 +78,7 @@ pub fn install_windows_fonts(ctx: &egui::Context) {
             FontFamily::Name("SegoeBold".into()),
             vec!["segoe_ui_bold".to_owned()],
         );
+        ctx.data_mut(|d| d.insert_temp(egui::Id::new("ds_has_segoe_bold"), true));
     }
 
     if let Ok(bytes) = std::fs::read(r"C:\Windows\Fonts\consola.ttf") {
@@ -90,6 +91,17 @@ pub fn install_windows_fonts(ctx: &egui::Context) {
     }
 
     ctx.set_fonts(fonts);
+}
+
+fn bold_font(ui: &Ui, size: f32) -> FontId {
+    let has_bold = ui
+        .ctx()
+        .data(|d| d.get_temp::<bool>(egui::Id::new("ds_has_segoe_bold")).unwrap_or(false));
+    if has_bold {
+        FontId::new(size, FontFamily::Name("SegoeBold".into()))
+    } else {
+        FontId::proportional(size)
+    }
 }
 
 /// Apply Windows 11 Fluent Obsidian Dark + Wine Red theme to the egui context.
@@ -131,29 +143,29 @@ pub fn apply_obsidian_theme(ctx: &egui::Context) {
 
     visuals.widgets.inactive.bg_fill = BG_ELEVATED;
     visuals.widgets.inactive.weak_bg_fill = BG_ELEVATED;
-    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, BORDER_SUBTLE);
-    visuals.widgets.inactive.fg_stroke = Stroke::new(1.0, TEXT_PRIMARY);
+    visuals.widgets.inactive.bg_stroke = Stroke::new(1.2, Color32::from_rgb(104, 92, 132));
+    visuals.widgets.inactive.fg_stroke = Stroke::new(1.3, TEXT_PRIMARY);
     visuals.widgets.inactive.corner_radius = CornerRadius::same(8);
     visuals.widgets.inactive.expansion = 0.0;
 
     visuals.widgets.hovered.bg_fill = BG_HOVER;
     visuals.widgets.hovered.weak_bg_fill = BG_HOVER;
-    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, ACCENT_WINE_BRIGHT);
-    visuals.widgets.hovered.fg_stroke = Stroke::new(1.0, Color32::WHITE);
+    visuals.widgets.hovered.bg_stroke = Stroke::new(1.2, ACCENT_WINE_BRIGHT);
+    visuals.widgets.hovered.fg_stroke = Stroke::new(1.3, Color32::WHITE);
     visuals.widgets.hovered.corner_radius = CornerRadius::same(8);
     visuals.widgets.hovered.expansion = 0.0;
 
     visuals.widgets.active.bg_fill = ACCENT_WINE;
     visuals.widgets.active.weak_bg_fill = ACCENT_WINE;
-    visuals.widgets.active.bg_stroke = Stroke::new(1.0, ACCENT_WINE_BRIGHT);
-    visuals.widgets.active.fg_stroke = Stroke::new(1.0, Color32::WHITE);
+    visuals.widgets.active.bg_stroke = Stroke::new(1.2, ACCENT_WINE_BRIGHT);
+    visuals.widgets.active.fg_stroke = Stroke::new(1.3, Color32::WHITE);
     visuals.widgets.active.corner_radius = CornerRadius::same(8);
     visuals.widgets.active.expansion = 0.0;
 
     visuals.widgets.open.bg_fill = BG_SELECTED;
     visuals.widgets.open.weak_bg_fill = BG_SELECTED;
-    visuals.widgets.open.bg_stroke = Stroke::new(1.0, ACCENT_WINE_BRIGHT);
-    visuals.widgets.open.fg_stroke = Stroke::new(1.0, Color32::WHITE);
+    visuals.widgets.open.bg_stroke = Stroke::new(1.2, ACCENT_WINE_BRIGHT);
+    visuals.widgets.open.fg_stroke = Stroke::new(1.3, Color32::WHITE);
     visuals.widgets.open.corner_radius = CornerRadius::same(8);
     visuals.widgets.open.expansion = 0.0;
 
@@ -164,15 +176,15 @@ pub fn apply_obsidian_theme(ctx: &egui::Context) {
         visuals,
         ..Default::default()
     };
-    style.spacing.item_spacing = vec2(8.0, 6.0);
+    style.spacing.item_spacing = vec2(8.0, 8.0);
     style.spacing.button_padding = vec2(12.0, 6.0);
     style.spacing.interact_size = vec2(40.0, CONTROL_HEIGHT);
     style.spacing.combo_height = 240.0;
     style.spacing.scroll.bar_width = 7.0;
     style.spacing.scroll.floating = true;
 
-    style.text_styles.insert(TextStyle::Heading, FontId::proportional(19.0));
-    style.text_styles.insert(TextStyle::Body, FontId::proportional(13.5));
+    style.text_styles.insert(TextStyle::Heading, FontId::proportional(20.0));
+    style.text_styles.insert(TextStyle::Body, FontId::proportional(13.0));
     style.text_styles.insert(TextStyle::Button, FontId::proportional(12.5));
     style.text_styles.insert(TextStyle::Small, FontId::proportional(11.5));
     style.text_styles.insert(TextStyle::Monospace, FontId::monospace(12.0));
@@ -186,7 +198,7 @@ pub fn card_frame() -> Frame {
         .fill(BG_SURFACE)
         .stroke(Stroke::new(1.0, BORDER_SUBTLE))
         .corner_radius(CornerRadius::same(8))
-        .inner_margin(Margin::same(14))
+        .inner_margin(Margin::same(16))
 }
 
 /// Highlighted hero card with subtle wine-red glow border.
@@ -195,7 +207,7 @@ pub fn hero_card_frame() -> Frame {
         .fill(BG_SURFACE)
         .stroke(Stroke::new(1.0, BORDER_WINE_GLOW))
         .corner_radius(CornerRadius::same(8))
-        .inner_margin(Margin::same(14))
+        .inner_margin(Margin::same(16))
 }
 
 /// Compact toolbar surface.
@@ -204,7 +216,165 @@ pub fn toolbar_frame() -> Frame {
         .fill(BG_SURFACE)
         .stroke(Stroke::new(1.0, BORDER_SUBTLE))
         .corner_radius(CornerRadius::same(8))
-        .inner_margin(Margin::symmetric(10, 7))
+        .inner_margin(Margin::symmetric(12, 8))
+}
+
+/// Wraps a `Frame` so every card always stretches across 100% of its available container width.
+pub fn full_width_card(ui: &mut Ui, frame: Frame, add_contents: impl FnOnce(&mut Ui)) {
+    frame.show(ui, |ui| {
+        let w = ui.available_width().max(0.0);
+        ui.set_min_width(w);
+        add_contents(ui);
+    });
+}
+
+/// Renders a responsive aligned path-picker row (`label` + full-width `TextEdit` + secondary button).
+/// Returns `true` when the browse button is clicked.
+pub fn path_picker_row(
+    ui: &mut Ui,
+    label: &str,
+    label_w: f32,
+    value: &mut String,
+    btn_label: &str,
+) -> bool {
+    let mut clicked = false;
+    ui.horizontal(|ui| {
+        let avail_w = ui.available_width();
+        let gap = ui.spacing().item_spacing.x;
+        let galley = ui.painter().layout_no_wrap(
+            btn_label.to_owned(),
+            FontId::proportional(12.5),
+            Color32::PLACEHOLDER,
+        );
+        let btn_w = 108.0_f32.max(galley.size().x + 28.0);
+        let input_outer_w = (avail_w - label_w - btn_w - gap * 2.0).max(160.0);
+        let input_inner_w = (input_outer_w - 20.0).max(24.0);
+
+        ui.allocate_ui_with_layout(
+            vec2(label_w, CONTROL_HEIGHT),
+            Layout::left_to_right(Align::Center),
+            |ui| {
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(label)
+                            .size(12.5)
+                            .color(TEXT_SECONDARY)
+                            .strong(),
+                    )
+                    .truncate(),
+                );
+            },
+        );
+
+        ui.add(
+            egui::TextEdit::singleline(value)
+                .font(TextStyle::Monospace)
+                .desired_width(input_inner_w)
+                .min_size(vec2(input_outer_w, CONTROL_HEIGHT))
+                .margin(Margin::symmetric(10, 6)),
+        );
+
+        if styled_button_impl(
+            ui,
+            btn_label,
+            BG_ELEVATED,
+            BG_HOVER,
+            BG_SELECTED,
+            BORDER_STRONG,
+            TEXT_PRIMARY,
+            btn_w,
+        )
+        .clicked()
+        {
+            clicked = true;
+        }
+    });
+    clicked
+}
+
+/// Renders an aligned control row using the exact same `label_w` column width as `path_picker_row`.
+pub fn labeled_control_row(
+    ui: &mut Ui,
+    label: &str,
+    label_w: f32,
+    add_control: impl FnOnce(&mut Ui),
+) {
+    ui.horizontal(|ui| {
+        ui.allocate_ui_with_layout(
+            vec2(label_w, CONTROL_HEIGHT),
+            Layout::left_to_right(Align::Center),
+            |ui| {
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(label)
+                            .size(12.5)
+                            .color(TEXT_SECONDARY)
+                            .strong(),
+                    )
+                    .truncate(),
+                );
+            },
+        );
+        add_control(ui);
+    });
+}
+
+/// Sleek circular Wine-Red numbered step badge with bold title and clear wrapped body copy.
+pub fn step_badge(ui: &mut Ui, number: &str, title: &str, body: &str) {
+    ui.horizontal_top(|ui| {
+        ui.spacing_mut().item_spacing.x = 12.0;
+        let (badge_rect, _) = ui.allocate_exact_size(vec2(26.0, 26.0), Sense::hover());
+        if ui.is_rect_visible(badge_rect) {
+            let p = ui.painter();
+            let center = badge_rect.center();
+            let radius = 12.5;
+            p.circle_filled(center, radius, ACCENT_WINE);
+            p.circle_stroke(center, radius, Stroke::new(1.2, ACCENT_WINE_BRIGHT));
+            let galley = p.layout_no_wrap(number.to_owned(), bold_font(ui, 12.5), Color32::WHITE);
+            p.galley(
+                pos2(
+                    center.x - galley.size().x * 0.5,
+                    center.y - galley.size().y * 0.5,
+                ),
+                galley,
+                Color32::WHITE,
+            );
+        }
+
+        ui.vertical(|ui| {
+            ui.set_min_width(ui.available_width().max(0.0));
+            ui.spacing_mut().item_spacing.y = 2.0;
+            ui.add(
+                egui::Label::new(RichText::new(title).size(13.5).color(TEXT_PRIMARY).strong())
+                    .wrap(),
+            );
+            ui.add(
+                egui::Label::new(RichText::new(body).size(12.0).color(TEXT_SECONDARY)).wrap(),
+            );
+        });
+    });
+}
+
+/// Renders side-by-side 50/50 columns when `available_width >= min_two_col_width`,
+/// and stacks cleanly into full-width single column when narrower.
+pub fn responsive_two_columns(
+    ui: &mut Ui,
+    min_two_col_width: f32,
+    left: impl FnOnce(&mut Ui),
+    right: impl FnOnce(&mut Ui),
+) {
+    if ui.available_width() >= min_two_col_width {
+        ui.columns(2, |cols| {
+            cols[0].set_min_width(cols[0].available_width().max(0.0));
+            cols[1].set_min_width(cols[1].available_width().max(0.0));
+            left(&mut cols[0]);
+            right(&mut cols[1]);
+        });
+    } else {
+        left(ui);
+        ui.add_space(12.0);
+        right(ui);
+    }
 }
 
 fn paint_top_specular(painter: &egui::Painter, rect: Rect, inset: f32) {
@@ -375,29 +545,45 @@ pub fn status_pill(ui: &mut Ui, text: &str, color: Color32) {
 
 /// Section header with a Wine-Red leading accent bar and optional muted subtitle.
 pub fn section_header(ui: &mut Ui, title: &str, subtitle: Option<&str>) {
-    ui.horizontal(|ui| {
-        let (bar_rect, _) = ui.allocate_exact_size(vec2(3.5, 20.0), Sense::hover());
+    ui.horizontal_top(|ui| {
+        let (bar_rect, _) = ui.allocate_exact_size(vec2(3.5, 22.0), Sense::hover());
         if ui.is_rect_visible(bar_rect) {
             ui.painter()
                 .rect_filled(bar_rect, CornerRadius::same(2), ACCENT_WINE_BRIGHT);
         }
         ui.vertical(|ui| {
-            ui.spacing_mut().item_spacing.y = 1.0;
-            ui.label(RichText::new(title).size(15.0).color(TEXT_PRIMARY).strong());
+            ui.set_min_width(ui.available_width().max(0.0));
+            ui.spacing_mut().item_spacing.y = 2.0;
+            ui.add(
+                egui::Label::new(RichText::new(title).size(14.5).color(TEXT_PRIMARY).strong())
+                    .wrap(),
+            );
             if let Some(sub) = subtitle {
-                ui.label(RichText::new(sub).size(11.5).color(TEXT_MUTED));
+                ui.add(egui::Label::new(RichText::new(sub).size(11.5).color(TEXT_MUTED)).wrap());
             }
         });
     });
-    ui.add_space(4.0);
+    ui.add_space(6.0);
 }
 
 /// Sidebar navigation button with left Wine-Red active indicator and optional pill tag.
+#[allow(dead_code)]
 pub fn sidebar_nav_item(
     ui: &mut Ui,
     label: &str,
     tag: Option<&str>,
     selected: bool,
+) -> Response {
+    sidebar_nav_item_accent(ui, label, tag, selected, false)
+}
+
+/// Sidebar navigation button with optional highlighted accent tag pill (e.g. `USB`).
+pub fn sidebar_nav_item_accent(
+    ui: &mut Ui,
+    label: &str,
+    tag: Option<&str>,
+    selected: bool,
+    highlight_tag: bool,
 ) -> Response {
     let width = ui.available_width();
     let height = 34.0;
@@ -460,33 +646,48 @@ pub fn sidebar_nav_item(
         );
 
         if let Some(tag_text) = tag {
+            let (tag_bg, tag_tc, tag_border) = if selected {
+                (
+                    Color32::from_rgba_unmultiplied(205, 34, 76, 56),
+                    ACCENT_WINE_SOFT,
+                    Some(Stroke::new(1.0, ACCENT_WINE_BRIGHT)),
+                )
+            } else if highlight_tag {
+                (
+                    Color32::from_rgba_unmultiplied(139, 92, 246, 48),
+                    Color32::from_rgb(208, 188, 255),
+                    Some(Stroke::new(1.0, ACCENT_VIOLET)),
+                )
+            } else {
+                (BG_ELEVATED, TEXT_MUTED, None)
+            };
+
             let tag_galley = p.layout_no_wrap(
                 tag_text.to_owned(),
-                FontId::proportional(10.0),
-                if selected { ACCENT_WINE_SOFT } else { TEXT_MUTED },
+                if highlight_tag {
+                    bold_font(ui, 10.0)
+                } else {
+                    FontId::proportional(10.0)
+                },
+                tag_tc,
             );
-            let tw = tag_galley.size().x + 10.0;
-            let th = 17.0;
+            let tw = tag_galley.size().x + 11.0;
+            let th = 18.0;
             let tag_rect = Rect::from_min_size(
                 pos2(rect.right() - tw - 8.0, rect.center().y - th * 0.5),
                 vec2(tw, th),
             );
-            p.rect_filled(
-                tag_rect,
-                CornerRadius::same(9),
-                if selected {
-                    Color32::from_rgba_unmultiplied(205, 34, 76, 48)
-                } else {
-                    BG_ELEVATED
-                },
-            );
+            p.rect_filled(tag_rect, CornerRadius::same(9), tag_bg);
+            if let Some(st) = tag_border {
+                p.rect_stroke(tag_rect, CornerRadius::same(9), st, StrokeKind::Inside);
+            }
             p.galley(
                 pos2(
                     tag_rect.center().x - tag_galley.size().x * 0.5,
                     tag_rect.center().y - tag_galley.size().y * 0.5,
                 ),
                 tag_galley,
-                if selected { ACCENT_WINE_SOFT } else { TEXT_MUTED },
+                tag_tc,
             );
         }
     }
@@ -494,11 +695,11 @@ pub fn sidebar_nav_item(
     resp
 }
 
-/// Crisp Fluent progress bar with Wine/Semantic fill and optional centered overlay caption.
+/// Crisp Fluent progress bar with Wine/Semantic fill and high-contrast WCAG AA overlay caption.
 pub fn progress_bar(ui: &mut Ui, fraction: f32, fill: Color32, caption: Option<&str>) {
     let clamped = fraction.clamp(0.0, 1.0);
     let width = ui.available_width().max(40.0);
-    let height = if caption.is_some() { 18.0 } else { 10.0 };
+    let height = if caption.is_some() { 22.0 } else { 10.0 };
     let (rect, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
 
     if ui.is_rect_visible(rect) {
@@ -511,23 +712,67 @@ pub fn progress_bar(ui: &mut Ui, fraction: f32, fill: Color32, caption: Option<&
             StrokeKind::Inside,
         );
 
-        if clamped > 0.002 {
-            let fill_w = (rect.width() * clamped).max(8.0).min(rect.width());
-            let fill_rect = Rect::from_min_size(rect.min, vec2(fill_w, rect.height()));
+        let fill_w = if clamped > 0.002 {
+            (rect.width() * clamped).max(8.0).min(rect.width())
+        } else {
+            0.0
+        };
+        let fill_rect = Rect::from_min_size(rect.min, vec2(fill_w, rect.height()));
+
+        if fill_w > 0.0 {
             p.rect_filled(fill_rect, CornerRadius::same(6), fill);
             paint_top_specular(p, fill_rect, 4.0);
         }
 
         if let Some(txt) = caption {
-            let galley = p.layout_no_wrap(txt.to_owned(), FontId::proportional(11.0), TEXT_PRIMARY);
-            p.galley(
-                pos2(
-                    rect.center().x - galley.size().x * 0.5,
-                    rect.center().y - galley.size().y * 0.5,
-                ),
-                galley,
-                TEXT_PRIMARY,
+            let luma =
+                (0.299 * fill.r() as f32 + 0.587 * fill.g() as f32 + 0.114 * fill.b() as f32)
+                    / 255.0;
+            let is_bright_fill = luma >= 0.48;
+            let font = bold_font(ui, 11.5);
+            let sample = p.layout_no_wrap(txt.to_owned(), font.clone(), TEXT_PRIMARY);
+            let text_pos = pos2(
+                rect.center().x - sample.size().x * 0.5,
+                rect.center().y - sample.size().y * 0.5,
             );
+
+            if is_bright_fill && clamped >= 0.45 {
+                // Dark crisp #09090E bold text over bright amber/emerald fill,
+                // split-clipped so any overhang onto dark BG_INPUT stays light.
+                let dark_galley = p.layout_no_wrap(txt.to_owned(), font.clone(), BG_VOID);
+                p.with_clip_rect(fill_rect)
+                    .galley(text_pos, dark_galley, BG_VOID);
+
+                if fill_w < rect.width() {
+                    let unfilled_rect = Rect::from_min_max(
+                        pos2(rect.left() + fill_w, rect.top()),
+                        rect.max,
+                    );
+                    let light_galley = p.layout_no_wrap(txt.to_owned(), font, TEXT_PRIMARY);
+                    p.with_clip_rect(unfilled_rect)
+                        .galley(text_pos, light_galley, TEXT_PRIMARY);
+                }
+            } else {
+                if fill_w > 0.0 && is_bright_fill {
+                    let dark_galley = p.layout_no_wrap(txt.to_owned(), font.clone(), BG_VOID);
+                    p.with_clip_rect(fill_rect)
+                        .galley(text_pos, dark_galley, BG_VOID);
+                    let unfilled_rect = Rect::from_min_max(
+                        pos2(rect.left() + fill_w, rect.top()),
+                        rect.max,
+                    );
+                    let light_galley = p.layout_no_wrap(txt.to_owned(), font, TEXT_PRIMARY);
+                    p.with_clip_rect(unfilled_rect)
+                        .galley(text_pos, light_galley, TEXT_PRIMARY);
+                } else {
+                    let shadow_col = Color32::from_black_alpha(170);
+                    let shadow_galley =
+                        p.layout_no_wrap(txt.to_owned(), font.clone(), shadow_col);
+                    p.galley(text_pos + vec2(0.0, 1.0), shadow_galley, shadow_col);
+                    let fg_galley = p.layout_no_wrap(txt.to_owned(), font, Color32::WHITE);
+                    p.galley(text_pos, fg_galley, Color32::WHITE);
+                }
+            }
         }
     }
 }
@@ -542,17 +787,26 @@ pub fn apply_dark_titlebar_best_effort() {
     use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
     use windows_sys::Win32::UI::WindowsAndMessaging::{FindWindowW, GetForegroundWindow};
 
-    let wide: Vec<u16> = OsStr::new("DarkSkull ISO Studio")
+    let v11_wide: Vec<u16> = OsStr::new("DarkSkull ISO Studio v1.1 — Windows 11 26H2")
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let legacy_wide: Vec<u16> = OsStr::new("DarkSkull ISO Studio")
         .encode_wide()
         .chain(std::iter::once(0))
         .collect();
 
     let hwnd: HWND = unsafe {
-        let found = FindWindowW(std::ptr::null(), wide.as_ptr());
+        let found = FindWindowW(std::ptr::null(), v11_wide.as_ptr());
         if !found.is_null() {
             found
         } else {
-            GetForegroundWindow()
+            let legacy = FindWindowW(std::ptr::null(), legacy_wide.as_ptr());
+            if !legacy.is_null() {
+                legacy
+            } else {
+                GetForegroundWindow()
+            }
         }
     };
 
@@ -621,7 +875,60 @@ mod tests {
         let ctx = egui::Context::default();
         install_windows_fonts(&ctx);
         apply_obsidian_theme(&ctx);
-        assert_eq!(ctx.style().visuals.panel_fill, BG_VOID);
-        assert_eq!(ctx.style().visuals.selection.bg_fill, BG_SELECTED);
+        let style = ctx.style();
+        assert_eq!(style.visuals.panel_fill, BG_VOID);
+        assert_eq!(style.visuals.selection.bg_fill, BG_SELECTED);
+        assert_eq!(style.visuals.widgets.inactive.bg_fill, BG_ELEVATED);
+        assert_eq!(
+            style.visuals.widgets.inactive.bg_stroke,
+            Stroke::new(1.2, Color32::from_rgb(104, 92, 132))
+        );
+    }
+
+    #[test]
+    fn new_layout_and_contrast_helpers_render_cleanly() {
+        let ctx = egui::Context::default();
+        apply_obsidian_theme(&ctx);
+        let mut path_val = r"C:\Users\Drakksz\Documents\Windows11-26H2-DarkSkull.iso".to_string();
+        let mut observed_card_w = 0.0_f32;
+        let mut observed_inner_min_w = 0.0_f32;
+        let mut observed_step_w = 0.0_f32;
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(1280.0, 820.0))),
+            ..Default::default()
+        };
+        let _ = ctx.run(raw, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                full_width_card(ui, card_frame(), |ui| {
+                    observed_card_w = ui.available_width();
+                    let _ = path_picker_row(ui, "Target ISO", 104.0, &mut path_val, "Browse");
+                    let pre_step = ui.min_rect().width();
+                    step_badge(ui, "1", "Step 1", "Wrapped instruction text.");
+                    observed_step_w = ui.min_rect().width() - pre_step;
+                    progress_bar(ui, 0.99, WARNING, Some("7.29 GiB / 7.30 GiB"));
+                    progress_bar(ui, 0.55, SUCCESS, Some("55%"));
+                    observed_inner_min_w = ui.min_rect().width();
+                });
+                responsive_two_columns(
+                    ui,
+                    940.0,
+                    |ui| {
+                        full_width_card(ui, card_frame(), |ui| {
+                            ui.label("Left");
+                        });
+                    },
+                    |ui| {
+                        full_width_card(ui, card_frame(), |ui| {
+                            ui.label("Right");
+                        });
+                    },
+                );
+            });
+        });
+        assert!(observed_card_w > 1200.0, "expected full-width card, got {observed_card_w}");
+        assert!(
+            observed_inner_min_w <= observed_card_w + 1.0,
+            "card inner content overflowed: {observed_inner_min_w} > {observed_card_w} (step_delta={observed_step_w})"
+        );
     }
 }
