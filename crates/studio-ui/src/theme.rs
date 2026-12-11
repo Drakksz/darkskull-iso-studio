@@ -276,6 +276,7 @@ pub fn path_picker_row(
 
         if styled_button_impl(
             ui,
+            true,
             btn_label,
             BG_ELEVATED,
             BG_HOVER,
@@ -392,6 +393,7 @@ fn paint_top_specular(painter: &egui::Painter, rect: Rect, inset: f32) {
 #[allow(clippy::too_many_arguments)]
 fn styled_button_impl(
     ui: &mut Ui,
+    enabled: bool,
     label: &str,
     fill: Color32,
     hover_fill: Color32,
@@ -400,7 +402,7 @@ fn styled_button_impl(
     text_color: Color32,
     min_width: f32,
 ) -> Response {
-    let enabled = ui.is_enabled();
+    let enabled = enabled && ui.is_enabled();
     let galley = ui.painter().layout_no_wrap(
         label.to_owned(),
         FontId::proportional(12.5),
@@ -409,7 +411,8 @@ fn styled_button_impl(
     let pad_x = 14.0;
     let width = (galley.size().x + pad_x * 2.0).max(min_width).max(CONTROL_HEIGHT);
 
-    let (rect, mut resp) = ui.allocate_exact_size(vec2(width, CONTROL_HEIGHT), Sense::click());
+    let sense = if enabled { Sense::click() } else { Sense::hover() };
+    let (rect, mut resp) = ui.allocate_exact_size(vec2(width, CONTROL_HEIGHT), sense);
     if enabled {
         resp = resp.on_hover_cursor(CursorIcon::PointingHand);
     }
@@ -475,8 +478,14 @@ fn styled_button_impl(
 
 /// Wine-Red primary accent CTA button (uniform 30px height).
 pub fn accent_button(ui: &mut Ui, label: &str) -> Response {
+    accent_button_enabled(ui, true, label)
+}
+
+/// Wine-Red primary accent CTA button with inline enabled state (wraps cleanly in `horizontal_wrapped`).
+pub fn accent_button_enabled(ui: &mut Ui, enabled: bool, label: &str) -> Response {
     styled_button_impl(
         ui,
+        enabled,
         label,
         ACCENT_WINE,
         ACCENT_WINE_BRIGHT,
@@ -489,8 +498,14 @@ pub fn accent_button(ui: &mut Ui, label: &str) -> Response {
 
 /// Spectral Violet secondary accent CTA button (uniform 30px height).
 pub fn violet_button(ui: &mut Ui, label: &str) -> Response {
+    violet_button_enabled(ui, true, label)
+}
+
+/// Spectral Violet secondary accent CTA button with inline enabled state (wraps cleanly in `horizontal_wrapped`).
+pub fn violet_button_enabled(ui: &mut Ui, enabled: bool, label: &str) -> Response {
     styled_button_impl(
         ui,
+        enabled,
         label,
         ACCENT_VIOLET_DEEP,
         ACCENT_VIOLET,
@@ -505,6 +520,7 @@ pub fn violet_button(ui: &mut Ui, label: &str) -> Response {
 pub fn secondary_button(ui: &mut Ui, label: &str) -> Response {
     styled_button_impl(
         ui,
+        true,
         label,
         BG_ELEVATED,
         BG_HOVER,
@@ -515,10 +531,32 @@ pub fn secondary_button(ui: &mut Ui, label: &str) -> Response {
     )
 }
 
+/// Outlined Obsidian secondary button with crisp high-contrast border (uniform 30px height).
+#[allow(dead_code)]
+pub fn outlined_button(ui: &mut Ui, label: &str) -> Response {
+    outlined_button_enabled(ui, true, label)
+}
+
+/// Outlined Obsidian secondary button with inline enabled state (wraps cleanly in `horizontal_wrapped`).
+pub fn outlined_button_enabled(ui: &mut Ui, enabled: bool, label: &str) -> Response {
+    styled_button_impl(
+        ui,
+        enabled,
+        label,
+        BG_INPUT,
+        BG_HOVER,
+        BG_SELECTED,
+        Color32::from_rgb(104, 92, 132),
+        TEXT_PRIMARY,
+        88.0,
+    )
+}
+
 /// Destructive crimson-wine button (uniform 30px height).
 pub fn danger_button(ui: &mut Ui, label: &str) -> Response {
     styled_button_impl(
         ui,
+        true,
         label,
         DANGER,
         DANGER_BRIGHT,
@@ -787,7 +825,7 @@ pub fn apply_dark_titlebar_best_effort() {
     use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
     use windows_sys::Win32::UI::WindowsAndMessaging::{FindWindowW, GetForegroundWindow};
 
-    let v11_wide: Vec<u16> = OsStr::new("DarkSkull ISO Studio v1.1 — Windows 11 26H2")
+    let v12_wide: Vec<u16> = OsStr::new("DarkSkull ISO Studio v1.2 — Windows 11 26H2")
         .encode_wide()
         .chain(std::iter::once(0))
         .collect();
@@ -797,7 +835,7 @@ pub fn apply_dark_titlebar_best_effort() {
         .collect();
 
     let hwnd: HWND = unsafe {
-        let found = FindWindowW(std::ptr::null(), v11_wide.as_ptr());
+        let found = FindWindowW(std::ptr::null(), v12_wide.as_ptr());
         if !found.is_null() {
             found
         } else {

@@ -6,7 +6,7 @@ mod theme;
 use eframe::egui;
 use std::sync::Arc;
 
-pub const WINDOW_TITLE: &str = "DarkSkull ISO Studio v1.1 — Windows 11 26H2";
+pub const WINDOW_TITLE: &str = "DarkSkull ISO Studio v1.2 — Windows 11 26H2";
 
 const ICON_64_RGBA: &[u8] = include_bytes!("../assets/darkskull_64.rgba");
 
@@ -65,6 +65,6 @@ mod tests {
         assert_eq!(icon.width, 64);
         assert_eq!(icon.height, 64);
         assert_eq!(icon.rgba.len(), 16_384);
-        assert_eq!(WINDOW_TITLE, "DarkSkull ISO Studio v1.1 — Windows 11 26H2");
+        assert_eq!(WINDOW_TITLE, "DarkSkull ISO Studio v1.2 — Windows 11 26H2");
     }
 }

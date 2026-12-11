@@ -2,7 +2,10 @@ use crate::catalog::download_asset;
 use crate::config::{format_bytes, JobEvent, JobSummary, LogLevel, StudioConfig};
 use crate::oem_patcher::run_oem_fast_patch;
 use crate::preflight::{run_preflight, sha256_file};
-use crate::usb::{launch_rufus_with_iso, write_iso_to_usb_direct};
+use crate::usb::{
+    copy_iso_to_usb_root, launch_rufus_with_iso, sync_darkskull_to_usb_root,
+    write_iso_to_usb_direct,
+};
 use crate::wim_engine::{
     emit_log, emit_progress, rescue_dism_mounts, run_full_v34_build, wimlib_export_esd,
     wimlib_inject_dir,
@@ -45,6 +48,13 @@ pub enum StudioJob {
         disk_number: u32,
         confirmation: String,
     },
+    CopyIsoToUsbRoot {
+        iso_path: PathBuf,
+        drive_letter: char,
+    },
+    SyncDarkSkullToUsbRoot {
+        drive_letter: char,
+    },
 }
 
 pub struct JobHandle {
@@ -65,6 +75,12 @@ fn title_for_job(job: &StudioJob) -> String {
         StudioJob::LaunchRufusWithIso { .. } => "Launch Rufus with ISO".to_string(),
         StudioJob::FlashUsbDirect { disk_number, .. } => {
             format!("Flash USB Direct (Disk {disk_number})")
+        }
+        StudioJob::CopyIsoToUsbRoot { drive_letter, .. } => {
+            format!("Copy ISO to USB Root ({}:\\)", drive_letter.to_ascii_uppercase())
+        }
+        StudioJob::SyncDarkSkullToUsbRoot { drive_letter } => {
+            format!("Sync Dark Skull to USB ({}:\\)", drive_letter.to_ascii_uppercase())
         }
     }
 }
@@ -277,6 +293,13 @@ pub fn spawn_job(cfg: StudioConfig, job: StudioJob) -> JobHandle {
                     &tx,
                     &cancel_worker,
                 ),
+                StudioJob::CopyIsoToUsbRoot {
+                    iso_path,
+                    drive_letter,
+                } => copy_iso_to_usb_root(&cfg, &iso_path, drive_letter, &tx, &cancel_worker),
+                StudioJob::SyncDarkSkullToUsbRoot { drive_letter } => {
+                    sync_darkskull_to_usb_root(&cfg, drive_letter, &tx, &cancel_worker)
+                }
             };
 
             let _ = tx.send(JobEvent::Finished(summary));
@@ -393,5 +416,55 @@ mod tests {
             assert!(line.contains(&report.checks[idx].category));
             assert!(line.contains(&report.checks[idx].name));
         }
+    }
+
+    #[test]
+    fn test_usb_root_jobs_wire_titles_and_guard_safely() {
+        let dir = tempdir().expect("tempdir");
+        let cfg = StudioConfig {
+            language: Language::PtBr,
+            edition_name: "Windows 11 Pro Dark Skull v3.4".to_string(),
+            edition_build: "26300.10251".to_string(),
+            work_root: dir.path().to_path_buf(),
+            source_iso: dir.path().join("missing.iso"),
+            target_iso: dir.path().join("out.iso"),
+            output_dir: dir.path().join("outputs"),
+            features: FeatureToggles::default(),
+        };
+
+        let copy_handle = spawn_job(
+            cfg.clone(),
+            StudioJob::CopyIsoToUsbRoot {
+                iso_path: dir.path().join("missing.iso"),
+                drive_letter: 'e',
+            },
+        );
+        assert_eq!(copy_handle.job_title, "Copy ISO to USB Root (E:\\)");
+        let mut copy_summary = None;
+        while let Ok(ev) = copy_handle.rx.recv() {
+            if let JobEvent::Finished(sum) = ev {
+                copy_summary = Some(sum);
+                break;
+            }
+        }
+        let copy_summary = copy_summary.expect("CopyIsoToUsbRoot should emit Finished");
+        assert!(!copy_summary.success);
+        assert!(copy_summary.message.contains("does not exist"));
+
+        let sync_handle = spawn_job(
+            cfg,
+            StudioJob::SyncDarkSkullToUsbRoot { drive_letter: 'c' },
+        );
+        assert_eq!(sync_handle.job_title, "Sync Dark Skull to USB (C:\\)");
+        let mut sync_summary = None;
+        while let Ok(ev) = sync_handle.rx.recv() {
+            if let JobEvent::Finished(sum) = ev {
+                sync_summary = Some(sum);
+                break;
+            }
+        }
+        let sync_summary = sync_summary.expect("SyncDarkSkullToUsbRoot should emit Finished");
+        assert!(!sync_summary.success);
+        assert!(sync_summary.message.contains("C:\\"));
     }
 }

@@ -96,7 +96,7 @@ pub struct DarkSkullStudioApp {
     selected_usb_disk: Option<u32>,
     usb_iso_path_buf: String,
     usb_iso_manual_override: bool,
-    usb_flash_confirm_buf: String,
+    confirm_usb_auto_flash: Option<UsbDriveInfo>,
 
     // Apps & Payloads
     manifest: Option<PayloadManifest>,
@@ -185,7 +185,7 @@ impl DarkSkullStudioApp {
             job_progress: 0.0,
             logs: vec![make_log(
                 LogLevel::Info,
-                "DarkSkull ISO Studio v1.1 initialized (Windows 11 26H2 • Dark Skull v3.4).",
+                "DarkSkull ISO Studio v1.2 initialized (Windows 11 26H2 • Dark Skull v3.4).",
             )],
             auto_scroll_logs: true,
             last_summary: None,
@@ -202,7 +202,7 @@ impl DarkSkullStudioApp {
             selected_usb_disk: None,
             usb_iso_path_buf: target_iso_buf,
             usb_iso_manual_override: false,
-            usb_flash_confirm_buf: String::new(),
+            confirm_usb_auto_flash: None,
             manifest: None,
             manifest_error: None,
             catalog_assets: known_assets(),
@@ -523,16 +523,15 @@ impl DarkSkullStudioApp {
         if let Some(rx) = &self.usb_scan_rx {
             match rx.try_recv() {
                 Ok(Ok(drives)) => {
-                    let prev_still_safe = self.selected_usb_disk.is_some_and(|num| {
+                    let prev_still_valid = self.selected_usb_disk.is_some_and(|num| {
                         drives.iter().any(|d| {
                             d.disk_number == num
                                 && d.bus_type.eq_ignore_ascii_case("USB")
                                 && !d.is_system
                                 && !d.is_boot
-                                && d.meets_8gb_min
                         })
                     });
-                    if !prev_still_safe {
+                    if !prev_still_valid {
                         self.selected_usb_disk = drives
                             .iter()
                             .find(|d| {
@@ -540,6 +539,13 @@ impl DarkSkullStudioApp {
                                     && !d.is_system
                                     && !d.is_boot
                                     && d.meets_8gb_min
+                            })
+                            .or_else(|| {
+                                drives.iter().find(|d| {
+                                    d.bus_type.eq_ignore_ascii_case("USB")
+                                        && !d.is_system
+                                        && !d.is_boot
+                                })
                             })
                             .map(|d| d.disk_number);
                     }
@@ -588,7 +594,7 @@ impl DarkSkullStudioApp {
             self.usb_iso_manual_override = false;
             self.usb_iso_path_buf = self.target_iso_buf.trim().to_string();
         }
-        if !self.usb_scanned_once {
+        if self.usb_scan_rx.is_none() {
             self.trigger_usb_scan();
         }
     }
@@ -869,7 +875,7 @@ impl DarkSkullStudioApp {
                                         .strong(),
                                 );
                                 ui.label(
-                                    RichText::new("ISO STUDIO v1.1")
+                                    RichText::new("ISO STUDIO v1.2")
                                         .size(11.0)
                                         .color(palette::ACCENT_WINE_SOFT)
                                         .strong(),
@@ -1145,12 +1151,12 @@ impl DarkSkullStudioApp {
             ),
             StudioTab::UsbRufus => (
                 self.t(
-                    "Pendrive Bootável & Rufus Automático (USB)",
-                    "Bootable USB & Automatic Rufus",
+                    "Pendrive Bootável & Auto-Configuração (USB)",
+                    "Bootable USB & 1-Click Auto-Setup",
                 ),
                 self.t(
-                    "Baixe o Rufus oficial automaticamente, abra com a ISO selecionada em 1 clique ou grave direto em UEFI (FAT32 + NTFS).",
-                    "Auto-download official Rufus, launch with your ISO in 1 click, or flash directly with native UEFI (FAT32 + NTFS).",
+                    "Auto-configure seu pendrive UEFI em 1 clique, copie a ISO para o root (Ventoy), atualize scripts DarkSkull (~5s) ou abra no Rufus.",
+                    "Auto-configure a UEFI USB drive in 1 click, copy the ISO to USB root (Ventoy), sync DarkSkull scripts (~5s), or launch Rufus.",
                 ),
             ),
             StudioTab::Tweaks => (
@@ -1346,7 +1352,10 @@ impl DarkSkullStudioApp {
 
                 if theme::violet_button(
                     ui,
-                    self.t("Gravar no Pendrive (Rufus)", "Flash to USB (Rufus)"),
+                    self.t(
+                        "Auto-Configurar Pendrive (USB)",
+                        "Auto-Configure USB Drive",
+                    ),
                 )
                 .clicked()
                 {
@@ -1562,7 +1571,7 @@ impl DarkSkullStudioApp {
 
                 if theme::secondary_button(
                     ui,
-                    self.t("Abrir Pendrive / Rufus", "Open USB / Rufus"),
+                    self.t("Auto-Configurar Pendrive (USB)", "Auto-Configure USB Drive"),
                 )
                 .clicked()
                 {
@@ -1782,11 +1791,30 @@ impl DarkSkullStudioApp {
     }
 
     // -------------------------------------------------------------------------
-    // Tab 2: Pendrive / Rufus USB (Auto-Rufus + Direct UEFI Flasher)
+    // Tab 2: Pendrive USB (1-Click Auto-Setup, Root/Ventoy, Sync $OEM$, Rufus)
     // -------------------------------------------------------------------------
     fn render_usb_rufus_tab(&mut self, ui: &mut Ui) {
         if !self.usb_scanned_once && self.usb_scan_rx.is_none() {
             self.trigger_usb_scan();
+        }
+
+        // Auto-select the first safe >= 8 GB USB drive automatically if none is selected
+        if self.selected_usb_disk.is_none() {
+            self.selected_usb_disk = self
+                .usb_drives
+                .iter()
+                .find(|d| {
+                    d.bus_type.eq_ignore_ascii_case("USB")
+                        && !d.is_system
+                        && !d.is_boot
+                        && d.meets_8gb_min
+                })
+                .or_else(|| {
+                    self.usb_drives.iter().find(|d| {
+                        d.bus_type.eq_ignore_ascii_case("USB") && !d.is_system && !d.is_boot
+                    })
+                })
+                .map(|d| d.disk_number);
         }
 
         let busy = self.active_job.is_some();
@@ -1794,319 +1822,27 @@ impl DarkSkullStudioApp {
         let lang = self.lang();
         let browse_lbl = tr(lang, "Selecionar", "Browse");
 
-        // Section A — Live USB Drive Detection
-        theme::full_width_card(ui, theme::card_frame(), |ui| {
-            let mut refresh_clicked = false;
-            ui.horizontal(|ui| {
-                let left_w = (ui.available_width() - 220.0).max(200.0);
-                ui.allocate_ui_with_layout(
-                    vec2(left_w, 0.0),
-                    Layout::top_down(Align::LEFT),
-                    |ui| {
-                        theme::section_header(
-                            ui,
-                            tr(
-                                lang,
-                                "1. Pendrives USB Conectados (Detecção em Tempo Real)",
-                                "1. Connected USB Flash Drives (Live Detection)",
-                            ),
-                            Some(tr(
-                                lang,
-                                "Detecta automaticamente discos USB >= 8 GB e bloqueia discos do sistema/boot contra formatação acidental.",
-                                "Automatically detects >= 8 GB USB drives and locks system/boot disks against accidental formatting.",
-                            )),
-                        );
-                    },
-                );
-
-                ui.with_layout(Layout::right_to_left(Align::TOP), |ui| {
-                    ui.add_enabled_ui(!scanning, |ui| {
-                        let btn_lbl = if scanning {
-                            tr(lang, "Escaneando…", "Scanning…")
-                        } else {
-                            tr(lang, "Atualizar Pendrives", "Refresh USB Drives")
-                        };
-                        if theme::secondary_button(ui, btn_lbl).clicked() {
-                            refresh_clicked = true;
-                        }
-                    });
-                });
-            });
-
-            if refresh_clicked {
-                self.trigger_usb_scan();
-            }
-
-            ui.horizontal_wrapped(|ui| {
-                if scanning {
-                    theme::status_pill(
-                        ui,
-                        tr(lang, "Consultando dispositivos USB…", "Querying USB devices…"),
-                        palette::ACCENT_VIOLET,
-                    );
-                } else {
-                    let safe_count = self
-                        .usb_drives
-                        .iter()
-                        .filter(|d| !d.is_system && !d.is_boot && d.meets_8gb_min)
-                        .count();
-                    theme::status_pill(
-                        ui,
-                        &format!(
-                            "{} {} • {} {}",
-                            self.usb_drives.len(),
-                            tr(lang, "detectado(s)", "detected"),
-                            safe_count,
-                            tr(lang, "pronto(s) >= 8 GB", "ready >= 8 GB")
-                        ),
-                        if safe_count > 0 {
-                            palette::SUCCESS
-                        } else {
-                            palette::TEXT_MUTED
-                        },
-                    );
-                }
-            });
-
-            if let Some(err) = &self.usb_scan_error {
-                ui.add_space(6.0);
-                theme::full_width_card(
-                    ui,
-                    Frame::new()
-                        .fill(Color32::from_rgba_unmultiplied(220, 30, 75, 22))
-                        .stroke(Stroke::new(1.0, palette::DANGER_BRIGHT))
-                        .corner_radius(CornerRadius::same(6))
-                        .inner_margin(Margin::same(10)),
-                    |ui| {
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(err).size(12.0).color(palette::DANGER_BRIGHT),
-                            )
-                            .wrap(),
-                        );
-                    },
-                );
-            }
-
-            ui.add_space(6.0);
-            if self.usb_drives.is_empty() {
-                if !scanning {
-                    theme::full_width_card(
-                        ui,
-                        Frame::new()
-                            .fill(palette::BG_INPUT)
-                            .stroke(Stroke::new(1.0, palette::BORDER_SUBTLE))
-                            .corner_radius(CornerRadius::same(8))
-                            .inner_margin(Margin::same(14)),
-                        |ui| {
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(tr(
-                                        lang,
-                                        "Conecte um pendrive de pelo menos 8 GB e clique em Atualizar.",
-                                        "Connect a USB flash drive of at least 8 GB and click Refresh.",
-                                    ))
-                                    .size(12.5)
-                                    .color(palette::TEXT_SECONDARY),
-                                )
-                                .wrap(),
-                            );
-                        },
-                    );
-                }
-            } else {
-                let mut picked_disk = None;
-                for drive in &self.usb_drives {
-                    let is_locked = drive.is_system || drive.is_boot;
-                    let is_eligible = !is_locked && drive.meets_8gb_min;
-                    let is_selected = self.selected_usb_disk == Some(drive.disk_number);
-
-                    let row_bg = if is_selected {
-                        palette::BG_SELECTED
-                    } else {
-                        palette::BG_ELEVATED
-                    };
-                    let row_border = if is_selected {
-                        palette::ACCENT_WINE_BRIGHT
-                    } else if is_locked {
-                        palette::BORDER_SUBTLE
-                    } else {
-                        palette::BORDER_STRONG
-                    };
-
-                    let letters = if drive.drive_letters.is_empty() {
-                        tr(lang, "Sem letra", "No letter").to_string()
-                    } else {
-                        drive.drive_letters.join(", ")
-                    };
-
-                    let resp = Frame::new()
-                        .fill(row_bg)
-                        .stroke(Stroke::new(1.0, row_border))
-                        .corner_radius(CornerRadius::same(8))
-                        .inner_margin(Margin::symmetric(12, 9))
-                        .show(ui, |ui| {
-                            ui.set_min_width(ui.available_width().max(0.0));
-                            let row_w = ui.available_width();
-                            let pills_reserve = 250.0;
-                            let left_w = (row_w - pills_reserve - 8.0).max(200.0);
-                            ui.horizontal(|ui| {
-                                ui.allocate_ui_with_layout(
-                                    vec2(left_w, 0.0),
-                                    Layout::left_to_right(Align::Center),
-                                    |ui| {
-                                        ui.add_enabled_ui(is_eligible, |ui| {
-                                            if ui.radio(is_selected, "").clicked() && is_eligible {
-                                                picked_disk = Some(drive.disk_number);
-                                            }
-                                        });
-
-                                        ui.vertical(|ui| {
-                                            ui.spacing_mut().item_spacing.y = 2.0;
-                                            ui.add(
-                                                egui::Label::new(
-                                                    RichText::new(format!(
-                                                        "Disk #{} — {}",
-                                                        drive.disk_number, drive.friendly_name
-                                                    ))
-                                                    .size(13.0)
-                                                    .color(if is_locked {
-                                                        palette::TEXT_MUTED
-                                                    } else {
-                                                        palette::TEXT_PRIMARY
-                                                    })
-                                                    .strong(),
-                                                )
-                                                .wrap(),
-                                            );
-                                            ui.add(
-                                                egui::Label::new(
-                                                    RichText::new(format!(
-                                                        "{}: {}  •  {}: {}  •  {}: {}",
-                                                        tr(lang, "Unidades", "Letters"),
-                                                        letters,
-                                                        tr(lang, "Barramento", "Bus"),
-                                                        drive.bus_type,
-                                                        tr(lang, "Tabela", "Partition"),
-                                                        drive.partition_style,
-                                                    ))
-                                                    .size(11.5)
-                                                    .monospace()
-                                                    .color(palette::TEXT_SECONDARY),
-                                                )
-                                                .wrap(),
-                                            );
-                                        });
-                                    },
-                                );
-
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    if is_locked {
-                                        theme::status_pill(
-                                            ui,
-                                            tr(lang, "SISTEMA (BLOQUEADO)", "SYSTEM (LOCKED)"),
-                                            palette::DANGER_BRIGHT,
-                                        );
-                                    } else if drive.meets_8gb_min {
-                                        theme::status_pill(
-                                            ui,
-                                            tr(lang, "OK >= 8 GB", "OK >= 8 GB"),
-                                            palette::SUCCESS,
-                                        );
-                                    } else {
-                                        theme::status_pill(
-                                            ui,
-                                            "< 8 GB",
-                                            palette::DANGER_BRIGHT,
-                                        );
-                                    }
-                                    theme::status_pill(
-                                        ui,
-                                        &format_bytes(drive.size_bytes),
-                                        palette::ACCENT_VIOLET,
-                                    );
-                                });
-                            });
-                        })
-                        .response;
-
-                    if is_eligible
-                        && resp
-                            .interact(egui::Sense::click())
-                            .on_hover_cursor(egui::CursorIcon::PointingHand)
-                            .clicked()
-                    {
-                        picked_disk = Some(drive.disk_number);
-                    }
-                    ui.add_space(6.0);
-                }
-
-                if let Some(num) = picked_disk {
-                    self.selected_usb_disk = Some(num);
-                }
-            }
-        });
-
-        ui.add_space(12.0);
-
-        // Prepare ISO path status shared across Method 1 & Method 2
-        let iso_path_clean = PathBuf::from(self.usb_iso_path_buf.trim());
-        let iso_bytes = iso_file_size(&iso_path_clean);
-        let iso_exists = iso_bytes.is_some();
-
-        // Section B — Method 1 (Recommended): Automatic Official Rufus Portable
+        // Card 1 (Hero Wine-Glow): 1-Click Auto-Configure USB / Copy to Root / Sync $OEM$
         theme::full_width_card(ui, theme::hero_card_frame(), |ui| {
-            let rufus_ready = self.tools.rufus.as_ref().is_some_and(|p| p.is_file());
             theme::section_header(
                 ui,
                 tr(
                     lang,
-                    "2. Método 1 (Recomendado): Gravar com Rufus Oficial Automático (1 Clique)",
-                    "2. Method 1 (Recommended): Flash with Official Auto-Rufus (1 Click)",
+                    "1. Auto-Configurar Pendrive USB (1 Clique)",
+                    "1. Auto-Configure USB Drive (1 Click)",
                 ),
                 Some(tr(
                     lang,
-                    "Baixa o Rufus Portable oficial assinado (GitHub pbatard/rufus) se ainda não estiver presente e já abre com a ISO carregada.",
-                    "Automatically downloads signed official Rufus Portable (GitHub pbatard/rufus) if missing and opens it with your ISO pre-selected.",
+                    "Formate e grave bootável UEFI automaticamente, coloque a ISO no root (Ventoy) ou atualize apenas os scripts DarkSkull (~5s).",
+                    "Auto-format & flash bootable UEFI, copy ISO to USB root (Ventoy), or update DarkSkull scripts directly (~5s).",
                 )),
             );
 
-            ui.horizontal_wrapped(|ui| {
-                if rufus_ready {
-                    theme::status_pill(
-                        ui,
-                        tr(lang, "Rufus Portable Pronto", "Rufus Portable Ready"),
-                        palette::SUCCESS,
-                    );
-                } else {
-                    theme::status_pill(
-                        ui,
-                        tr(
-                            lang,
-                            "Auto-Download Oficial (~1.9 MB)",
-                            "Official Auto-Download (~1.9 MB)",
-                        ),
-                        palette::ACCENT_VIOLET,
-                    );
-                }
-
-                if let Some(rufus_path) = &self.tools.rufus {
-                    if rufus_path.is_file() {
-                        ui.label(
-                            RichText::new(rufus_path.display().to_string())
-                                .size(11.5)
-                                .monospace()
-                                .color(palette::TEXT_MUTED),
-                        );
-                    }
-                }
-            });
-
-            ui.add_space(8.0);
+            // Top Row: ISO path picker + Fits8GbUsbRufus pill + Refresh USB button
             if pick_path_row(
                 ui,
-                tr(lang, "ISO p/ Gravar", "ISO to Flash"),
-                104.0,
+                tr(lang, "ISO Alvo", "Target ISO"),
+                92.0,
                 &mut self.usb_iso_path_buf,
                 PathPickKind::Iso,
                 browse_lbl,
@@ -2115,7 +1851,25 @@ impl DarkSkullStudioApp {
                     self.usb_iso_path_buf.trim() != self.target_iso_buf.trim();
             }
 
+            let iso_path_clean = PathBuf::from(self.usb_iso_path_buf.trim());
+            let iso_bytes = iso_file_size(&iso_path_clean);
+            let iso_exists = iso_bytes.is_some();
+
             ui.add_space(6.0);
+            let mut refresh_clicked = false;
+            let mut reset_target_iso = false;
+
+            let safe_count = self
+                .usb_drives
+                .iter()
+                .filter(|d| {
+                    d.bus_type.eq_ignore_ascii_case("USB")
+                        && !d.is_system
+                        && !d.is_boot
+                        && d.meets_8gb_min
+                })
+                .count();
+
             ui.horizontal_wrapped(|ui| {
                 match iso_bytes {
                     Some(bytes) => {
@@ -2154,15 +1908,476 @@ impl DarkSkullStudioApp {
                     )
                     .clicked()
                 {
-                    self.usb_iso_manual_override = false;
-                    self.usb_iso_path_buf = self.target_iso_buf.trim().to_string();
+                    reset_target_iso = true;
+                }
+
+                if scanning {
+                    theme::status_pill(
+                        ui,
+                        tr(lang, "Consultando USB…", "Scanning USB…"),
+                        palette::ACCENT_VIOLET,
+                    );
+                } else {
+                    theme::status_pill(
+                        ui,
+                        &format!(
+                            "{} {} • {} {}",
+                            self.usb_drives.len(),
+                            tr(lang, "detectado(s)", "detected"),
+                            safe_count,
+                            tr(lang, "pronto(s) >= 8 GB", "ready >= 8 GB")
+                        ),
+                        if safe_count > 0 {
+                            palette::SUCCESS
+                        } else {
+                            palette::TEXT_MUTED
+                        },
+                    );
+                }
+
+                ui.add_enabled_ui(!scanning, |ui| {
+                    let btn_lbl = if scanning {
+                        tr(lang, "Escaneando…", "Scanning…")
+                    } else {
+                        tr(lang, "Atualizar Pendrives", "Refresh USB Drives")
+                    };
+                    if theme::secondary_button(ui, btn_lbl).clicked() {
+                        refresh_clicked = true;
+                    }
+                });
+            });
+
+            if reset_target_iso {
+                self.usb_iso_manual_override = false;
+                self.usb_iso_path_buf = self.target_iso_buf.trim().to_string();
+            }
+            if refresh_clicked {
+                self.trigger_usb_scan();
+            }
+
+            if let Some(err) = &self.usb_scan_error {
+                ui.add_space(6.0);
+                theme::full_width_card(
+                    ui,
+                    Frame::new()
+                        .fill(Color32::from_rgba_unmultiplied(220, 30, 75, 22))
+                        .stroke(Stroke::new(1.0, palette::DANGER_BRIGHT))
+                        .corner_radius(CornerRadius::same(6))
+                        .inner_margin(Margin::same(10)),
+                    |ui| {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(err).size(12.0).color(palette::DANGER_BRIGHT),
+                            )
+                            .wrap(),
+                        );
+                    },
+                );
+            }
+
+            // Live USB Pendrives List
+            ui.add_space(8.0);
+            if self.usb_drives.is_empty() {
+                if !scanning {
+                    theme::full_width_card(
+                        ui,
+                        Frame::new()
+                            .fill(palette::BG_INPUT)
+                            .stroke(Stroke::new(1.0, palette::BORDER_SUBTLE))
+                            .corner_radius(CornerRadius::same(8))
+                            .inner_margin(Margin::same(14)),
+                        |ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(tr(
+                                        lang,
+                                        "Nenhum pendrive USB detectado. Conecte um pendrive (>= 8 GB recomendado) e clique em \"Atualizar Pendrives\".",
+                                        "No USB drive detected. Plug in a USB flash drive (>= 8 GB recommended) and click \"Refresh USB Drives\".",
+                                    ))
+                                    .size(12.5)
+                                    .color(palette::TEXT_SECONDARY),
+                                )
+                                .wrap(),
+                            );
+                        },
+                    );
+                }
+            } else {
+                let mut picked_disk = None;
+                let drives_snapshot = self.usb_drives.clone();
+                for drive in &drives_snapshot {
+                    if let Some(num) = self.render_usb_drive_row(ui, drive) {
+                        picked_disk = Some(num);
+                    }
+                    ui.add_space(6.0);
+                }
+                if let Some(num) = picked_disk {
+                    self.selected_usb_disk = Some(num);
+                }
+            }
+
+            // Selected USB Drive + 3 Big 1-Click Action Buttons
+            let selected_drive = self
+                .usb_drives
+                .iter()
+                .find(|d| {
+                    Some(d.disk_number) == self.selected_usb_disk
+                        && d.bus_type.eq_ignore_ascii_case("USB")
+                        && !d.is_system
+                        && !d.is_boot
+                })
+                .cloned();
+            let primary_letter = selected_drive.as_ref().and_then(primary_usb_drive_letter);
+            let letter_tag = primary_letter
+                .map(|c| format!(r"{c}:\"))
+                .unwrap_or_else(|| tr(lang, "Sem letra", "No letter").to_string());
+
+            ui.add_space(4.0);
+            if selected_drive.as_ref().is_some_and(|d| d.is_ventoy) {
+                let ventoy_msg = if primary_letter.is_some() {
+                    format!(
+                        "{} \"{}\" ({letter_tag}) {}",
+                        tr(lang, "Recomendado: clique em", "Recommended: click"),
+                        tr(lang, "Colocar ISO no Root", "Copy ISO to Root"),
+                        tr(
+                            lang,
+                            "para copiar apenas a ISO sem apagar seu Ventoy.",
+                            "to copy only the ISO without erasing your Ventoy drive.",
+                        ),
+                    )
+                } else {
+                    tr(
+                        lang,
+                        "Ventoy detectado, mas sem letra de unidade montada. Monte/atribua uma letra no Windows e clique em \"Atualizar Pendrives\" (ou use Auto-Configurar para formatar).",
+                        "Ventoy detected without a mounted drive letter. Assign a letter in Windows and click \"Refresh USB Drives\" (or use Auto-Configure to reformat).",
+                    )
+                    .to_string()
+                };
+                theme::full_width_card(
+                    ui,
+                    Frame::new()
+                        .fill(Color32::from_rgba_unmultiplied(139, 92, 246, 26))
+                        .stroke(Stroke::new(1.0, palette::ACCENT_VIOLET))
+                        .corner_radius(CornerRadius::same(8))
+                        .inner_margin(Margin::symmetric(12, 9)),
+                    |ui| {
+                        ui.horizontal_top(|ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            theme::status_pill(
+                                ui,
+                                tr(lang, "Ventoy Detectado!", "Ventoy Detected!"),
+                                palette::ACCENT_VIOLET,
+                            );
+                            ui.vertical(|ui| {
+                                ui.set_min_width(ui.available_width().max(0.0));
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(ventoy_msg)
+                                            .size(12.0)
+                                            .color(palette::TEXT_PRIMARY)
+                                            .strong(),
+                                    )
+                                    .wrap(),
+                                );
+                            });
+                        });
+                    },
+                );
+                ui.add_space(8.0);
+            }
+
+            theme::full_width_card(
+                ui,
+                Frame::new()
+                    .fill(palette::BG_INPUT)
+                    .stroke(Stroke::new(1.0, palette::BORDER_STRONG))
+                    .corner_radius(CornerRadius::same(8))
+                    .inner_margin(Margin::same(14)),
+                |ui| {
+                    if let Some(d) = &selected_drive {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(
+                                RichText::new(tr(
+                                    lang,
+                                    "Pendrive Selecionado:",
+                                    "Selected USB Drive:",
+                                ))
+                                .size(12.5)
+                                .color(palette::TEXT_SECONDARY)
+                                .strong(),
+                            );
+                            ui.label(
+                                RichText::new(format!(
+                                    "Disk #{} — {} ({}) • {}",
+                                    d.disk_number,
+                                    d.friendly_name,
+                                    letter_tag,
+                                    format_bytes(d.size_bytes)
+                                ))
+                                .size(12.5)
+                                .color(palette::TEXT_PRIMARY)
+                                .strong(),
+                            );
+                        });
+                    } else {
+                        ui.label(
+                            RichText::new(tr(
+                                lang,
+                                "Selecione ou conecte um pendrive USB seguro (>= 8 GB) acima para habilitar os botões de 1 clique.",
+                                "Select or connect a safe USB drive (>= 8 GB) above to enable the 1-click actions.",
+                            ))
+                            .size(12.5)
+                            .color(palette::WARNING),
+                        );
+                    }
+
+                    ui.add_space(8.0);
+                    let (can_auto_flash, can_root_copy, can_root_sync) =
+                        usb_action_availability(
+                            busy,
+                            iso_bytes,
+                            selected_drive.as_ref(),
+                            primary_letter,
+                        );
+
+                    let mut open_auto_modal = false;
+                    let mut start_root_copy = false;
+                    let mut start_root_sync = false;
+
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = vec2(10.0, 8.0);
+
+                        let auto_resp = theme::accent_button_enabled(
+                            ui,
+                            can_auto_flash,
+                            tr(
+                                lang,
+                                "Auto-Configurar Pendrive (UEFI Bootável)",
+                                "Auto-Configure USB Drive (UEFI Bootable)",
+                            ),
+                        );
+                        if auto_resp.clicked() && can_auto_flash {
+                            open_auto_modal = true;
+                        }
+                        if !can_auto_flash {
+                            let auto_hint = if busy {
+                                tr(
+                                    lang,
+                                    "Aguarde o job em andamento terminar ou cancele-o.",
+                                    "Wait for the active job to finish or cancel it.",
+                                )
+                            } else if !iso_exists {
+                                tr(
+                                    lang,
+                                    "Selecione uma ISO válida antes de configurar o pendrive.",
+                                    "Select a valid ISO file before configuring the USB drive.",
+                                )
+                            } else if selected_drive.as_ref().is_some_and(|d| d.meets_8gb_min) {
+                                tr(
+                                    lang,
+                                    "O pendrive selecionado não possui espaço para ISO + 256 MiB de boot FAT32.",
+                                    "Selected USB drive is smaller than ISO + 256 MiB FAT32 boot margin.",
+                                )
+                            } else {
+                                tr(
+                                    lang,
+                                    "Requer uma ISO válida e um pendrive USB >= 8 GB selecionado.",
+                                    "Requires a valid ISO file and a selected >= 8 GB USB drive.",
+                                )
+                            };
+                            auto_resp.on_hover_text(auto_hint);
+                        }
+
+                        let root_lbl = format!(
+                            "{} ({letter_tag})",
+                            tr(lang, "Colocar ISO no Root", "Copy ISO to Root")
+                        );
+                        let root_resp = theme::violet_button_enabled(ui, can_root_copy, &root_lbl);
+                        if root_resp.clicked() && can_root_copy {
+                            start_root_copy = true;
+                        }
+                        if !can_root_copy {
+                            root_resp.on_hover_text(tr(
+                                lang,
+                                "Requer uma ISO válida e um pendrive USB com letra de unidade montada (ex: E:\\).",
+                                "Requires a valid ISO file and a USB drive with a mounted letter (e.g. E:\\).",
+                            ));
+                        }
+
+                        let sync_lbl = format!(
+                            "{} ({letter_tag}) (~5s)",
+                            tr(
+                                lang,
+                                "Atualizar Scripts/$OEM$ no Root",
+                                "Update Scripts/$OEM$ on Root",
+                            )
+                        );
+                        let sync_resp = theme::outlined_button_enabled(ui, can_root_sync, &sync_lbl);
+                        if sync_resp.clicked() && can_root_sync {
+                            start_root_sync = true;
+                        }
+                        if !can_root_sync {
+                            sync_resp.on_hover_text(tr(
+                                lang,
+                                "Requer um pendrive USB com letra de unidade montada (ex: E:\\).",
+                                "Requires a USB drive with a mounted drive letter (e.g. E:\\).",
+                            ));
+                        }
+                    });
+
+                    if selected_drive.is_some() && primary_letter.is_none() {
+                        ui.add_space(6.0);
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(tr(
+                                    lang,
+                                    "Pendrive sem letra montada (RAW / não formatado): 'Colocar ISO no Root' e 'Atualizar Scripts/$OEM$' ficam desabilitados; use 'Auto-Configurar Pendrive' para criar partições e formatar do zero.",
+                                    "USB drive has no mounted drive letter (RAW / unformatted): 'Copy ISO to Root' and 'Update Scripts/$OEM$' are disabled; use 'Auto-Configure USB Drive' to partition and format from scratch.",
+                                ))
+                                .size(11.5)
+                                .color(palette::WARNING),
+                            )
+                            .wrap(),
+                        );
+                    }
+
+                    if open_auto_modal {
+                        self.confirm_usb_auto_flash = selected_drive.clone();
+                    }
+                    if start_root_copy {
+                        if let Some(letter) = primary_letter {
+                            self.start_job(
+                                StudioJob::CopyIsoToUsbRoot {
+                                    iso_path: iso_path_clean.clone(),
+                                    drive_letter: letter,
+                                },
+                                true,
+                            );
+                        }
+                    }
+                    if start_root_sync {
+                        if let Some(letter) = primary_letter {
+                            self.start_job(
+                                StudioJob::SyncDarkSkullToUsbRoot {
+                                    drive_letter: letter,
+                                },
+                                false,
+                            );
+                        }
+                    }
+
+                    ui.add_space(10.0);
+                    let captions = [
+                        (
+                            tr(lang, "UEFI Auto", "UEFI Auto"),
+                            palette::ACCENT_WINE_SOFT,
+                            tr(
+                                lang,
+                                "Formata o pendrive (GPT: 1 GB FAT32 EFI + NTFS) e grava a ISO bootável automaticamente. Pede confirmação segura antes de apagar.",
+                                "Formats the USB drive (GPT: 1 GB FAT32 EFI + NTFS) and writes the bootable ISO automatically. Shows a safe confirmation dialog first.",
+                            ),
+                        ),
+                        (
+                            tr(lang, "Root / Ventoy", "Root / Ventoy"),
+                            palette::ACCENT_VIOLET,
+                            tr(
+                                lang,
+                                "Copia apenas o arquivo .iso para a raiz do pendrive selecionado sem apagar outros arquivos (ideal para Ventoy).",
+                                "Copies only the .iso file to the selected drive root without erasing existing files (ideal for Ventoy).",
+                            ),
+                        ),
+                        (
+                            tr(lang, "Scripts ~5s", "Scripts ~5s"),
+                            palette::SUCCESS,
+                            tr(
+                                lang,
+                                "Atualiza Autounattend.xml, ei.cfg, SetupComplete.cmd, Fix-VMwareNat.ps1 e Tools\\ direto num pendrive já gravado (~5s).",
+                                "Updates Autounattend.xml, ei.cfg, SetupComplete.cmd, Fix-VMwareNat.ps1 and Tools\\ directly on an existing Windows USB (~5s).",
+                            ),
+                        ),
+                    ];
+                    for (badge, col, desc) in captions {
+                        ui.horizontal_top(|ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            theme::status_pill(ui, badge, col);
+                            ui.vertical(|ui| {
+                                ui.set_min_width(ui.available_width().max(0.0));
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(desc)
+                                            .size(11.5)
+                                            .color(palette::TEXT_SECONDARY),
+                                    )
+                                    .wrap(),
+                                );
+                            });
+                        });
+                        ui.add_space(2.0);
+                    }
+                },
+            );
+        });
+
+        ui.add_space(12.0);
+
+        // Card 2: Optional Official Automatic Rufus (UEFI + Legacy BIOS MBR)
+        theme::full_width_card(ui, theme::card_frame(), |ui| {
+            let rufus_ready = self.tools.rufus.as_ref().is_some_and(|p| p.is_file());
+            let iso_path_clean = PathBuf::from(self.usb_iso_path_buf.trim());
+            let iso_exists = iso_file_size(&iso_path_clean).is_some();
+
+            theme::section_header(
+                ui,
+                tr(
+                    lang,
+                    "2. Rufus Oficial Automático (Opcional — UEFI + BIOS Legacy)",
+                    "2. Official Automatic Rufus (Optional — UEFI + Legacy BIOS)",
+                ),
+                Some(tr(
+                    lang,
+                    "Baixa o Rufus Portable oficial assinado (GitHub pbatard/rufus) se ausente e abre com a ISO carregada. Recomendado para BIOS antiga (MBR).",
+                    "Downloads signed official Rufus Portable (GitHub pbatard/rufus) if missing and opens it with your ISO pre-selected. Useful for Legacy BIOS (MBR).",
+                )),
+            );
+
+            ui.horizontal_wrapped(|ui| {
+                if rufus_ready {
+                    theme::status_pill(
+                        ui,
+                        tr(lang, "Rufus Portable Pronto", "Rufus Portable Ready"),
+                        palette::SUCCESS,
+                    );
+                } else {
+                    theme::status_pill(
+                        ui,
+                        tr(
+                            lang,
+                            "Auto-Download Oficial (~1.9 MB)",
+                            "Official Auto-Download (~1.9 MB)",
+                        ),
+                        palette::ACCENT_VIOLET,
+                    );
+                }
+
+                if let Some(rufus_path) = &self.tools.rufus {
+                    if rufus_path.is_file() {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(rufus_path.display().to_string())
+                                    .size(11.5)
+                                    .monospace()
+                                    .color(palette::TEXT_MUTED),
+                            )
+                            .wrap(),
+                        );
+                    }
                 }
             });
 
             ui.add_space(8.0);
             ui.horizontal_wrapped(|ui| {
                 ui.add_enabled_ui(!busy && iso_exists, |ui| {
-                    if theme::accent_button(
+                    if theme::violet_button(
                         ui,
                         tr(
                             lang,
@@ -2203,7 +2418,7 @@ impl DarkSkullStudioApp {
                 }
 
                 ui.add_enabled_ui(!busy, |ui| {
-                    if theme::violet_button(
+                    if theme::secondary_button(
                         ui,
                         tr(lang, "Atualizar Rufus Portable", "Update Rufus Portable"),
                     )
@@ -2219,7 +2434,7 @@ impl DarkSkullStudioApp {
                 });
             });
 
-            ui.add_space(12.0);
+            ui.add_space(10.0);
             theme::full_width_card(
                 ui,
                 Frame::new()
@@ -2262,8 +2477,8 @@ impl DarkSkullStudioApp {
                         ),
                         tr(
                             lang,
-                            "Mantenha Esquema de partição: GPT (PCs UEFI modernos) ou MBR (BIOS antiga) e Sistema de arquivos: NTFS (o install.esd tem 6.43 GiB > 4 GB FAT32; o Rufus ativa UEFI:NTFS automaticamente).",
-                            "Keep Partition scheme: GPT (modern UEFI PCs) or MBR (legacy BIOS) and File system: NTFS (install.esd is 6.43 GiB > 4 GB FAT32; Rufus enables UEFI:NTFS automatically).",
+                            "Mantenha Esquema de partição: GPT (PCs UEFI modernos) ou MBR (BIOS antiga) e Sistema de arquivos: NTFS (o install.esd tem > 4 GB FAT32; o Rufus ativa UEFI:NTFS automaticamente).",
+                            "Keep Partition scheme: GPT (modern UEFI PCs) or MBR (legacy BIOS) and File system: NTFS (install.esd exceeds 4 GB FAT32; Rufus enables UEFI:NTFS automatically).",
                         ),
                     );
                     ui.add_space(8.0);
@@ -2285,194 +2500,339 @@ impl DarkSkullStudioApp {
                 },
             );
         });
+    }
 
-        ui.add_space(12.0);
+    fn render_usb_drive_row(&self, ui: &mut Ui, drive: &UsbDriveInfo) -> Option<u32> {
+        let lang = self.lang();
+        let is_locked =
+            drive.is_system || drive.is_boot || !drive.bus_type.eq_ignore_ascii_case("USB");
+        let is_selected = self.selected_usb_disk == Some(drive.disk_number);
 
-        // Section C — Method 2 (Direct Native UEFI Flasher: FAT32 + NTFS)
-        theme::full_width_card(ui, theme::card_frame(), |ui| {
-            theme::section_header(
-                ui,
-                tr(
-                    lang,
-                    "3. Método 2 (Sem Rufus): Gravar Direto no Pendrive (UEFI Nativo FAT32 + NTFS)",
-                    "3. Method 2 (No Rufus): Flash Directly to USB (Native UEFI FAT32 + NTFS)",
-                ),
-                Some(tr(
-                    lang,
-                    "Cria automaticamente um pendrive UEFI dual-partition sem depender de ferramentas externas.",
-                    "Automatically builds a dual-partition UEFI bootable USB drive without external software.",
-                )),
-            );
+        let row_bg = if is_selected {
+            palette::BG_SELECTED
+        } else {
+            palette::BG_ELEVATED
+        };
+        let row_border = if is_selected {
+            palette::ACCENT_WINE_BRIGHT
+        } else if is_locked {
+            palette::BORDER_SUBTLE
+        } else if drive.is_ventoy {
+            palette::ACCENT_VIOLET
+        } else {
+            palette::BORDER_STRONG
+        };
 
-            theme::full_width_card(
-                ui,
-                Frame::new()
-                    .fill(Color32::from_rgba_unmultiplied(245, 158, 11, 20))
-                    .stroke(Stroke::new(1.0, palette::WARNING))
-                    .corner_radius(CornerRadius::same(8))
-                    .inner_margin(Margin::same(12)),
-                |ui| {
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(tr(
-                                lang,
-                                "ATENÇÃO — FORMATAÇÃO DESTRUTIVA: Formata o pendrive USB selecionado em GPT com partição FAT32 (1 GB) para boot UEFI + partição NTFS para a ISO (necessário pois install.esd > 4 GB), sem precisar abrir programas externos. TODOS OS DADOS do pendrive selecionado serão apagados.",
-                                "WARNING — DESTRUCTIVE FORMAT: Formats the selected USB drive as GPT with a 1 GB FAT32 UEFI boot partition + NTFS partition for the ISO (required because install.esd > 4 GB), with no external tools needed. ALL DATA on the selected drive will be erased.",
-                            ))
-                            .size(12.0)
-                            .color(palette::WARNING)
-                            .strong(),
-                        )
-                        .wrap(),
+        let letters_display = format_usb_drive_letters(drive, lang);
+        let mut clicked = false;
+
+        let resp = Frame::new()
+            .fill(row_bg)
+            .stroke(Stroke::new(1.0, row_border))
+            .corner_radius(CornerRadius::same(8))
+            .inner_margin(Margin::symmetric(12, 9))
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width().max(0.0));
+                let row_w = ui.available_width();
+
+                let draw_pills = |ui: &mut Ui| {
+                    if is_locked {
+                        theme::status_pill(
+                            ui,
+                            tr(lang, "SISTEMA (BLOQUEADO)", "SYSTEM (LOCKED)"),
+                            palette::DANGER_BRIGHT,
+                        );
+                    } else if drive.meets_8gb_min {
+                        theme::status_pill(ui, "OK >= 8 GB", palette::SUCCESS);
+                    } else {
+                        theme::status_pill(ui, "< 8 GB", palette::DANGER_BRIGHT);
+                    }
+
+                    theme::status_pill(
+                        ui,
+                        &format_bytes(drive.size_bytes),
+                        Color32::from_rgb(132, 180, 255),
                     );
-                },
-            );
 
-            ui.add_space(8.0);
-            let safe_drives: Vec<&UsbDriveInfo> = self
-                .usb_drives
-                .iter()
-                .filter(|d| {
-                    d.bus_type.eq_ignore_ascii_case("USB")
-                        && !d.is_system
-                        && !d.is_boot
-                        && d.meets_8gb_min
-                })
-                .collect();
+                    if drive.is_ventoy {
+                        theme::status_pill(ui, "Ventoy", palette::ACCENT_VIOLET);
+                    }
+                };
 
-            if safe_drives.is_empty() {
-                ui.add(
-                    egui::Label::new(
+                let draw_info = |ui: &mut Ui| {
+                    ui.add_enabled_ui(!is_locked, |ui| {
+                        if ui.radio(is_selected, "").clicked() && !is_locked {
+                            clicked = true;
+                        }
+                    });
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 2.0;
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(format!(
+                                    "Disk #{} — {}",
+                                    drive.disk_number, drive.friendly_name
+                                ))
+                                .size(13.0)
+                                .color(if is_locked {
+                                    palette::TEXT_MUTED
+                                } else {
+                                    palette::TEXT_PRIMARY
+                                })
+                                .strong(),
+                            )
+                            .wrap(),
+                        );
+                        let labels_suffix = if drive.volume_labels.is_empty() {
+                            String::new()
+                        } else {
+                            format!(
+                                "  •  {}: {}",
+                                tr(lang, "Rótulos", "Labels"),
+                                drive.volume_labels.join(", ")
+                            )
+                        };
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(format!(
+                                    "{}: {}  •  {}: {}  •  {}: {}{}",
+                                    tr(lang, "Unidade", "Drive"),
+                                    letters_display,
+                                    tr(lang, "Barramento", "Bus"),
+                                    drive.bus_type,
+                                    tr(lang, "Tabela", "Partition"),
+                                    drive.partition_style,
+                                    labels_suffix,
+                                ))
+                                .size(11.5)
+                                .monospace()
+                                .color(palette::TEXT_SECONDARY),
+                            )
+                            .wrap(),
+                        );
+                    });
+                };
+
+                if row_w >= 610.0 {
+                    let pills_reserve = if drive.is_ventoy { 295.0 } else { 225.0 };
+                    let left_w = (row_w - pills_reserve - 8.0).max(200.0);
+                    ui.horizontal(|ui| {
+                        ui.allocate_ui_with_layout(
+                            vec2(left_w, 0.0),
+                            Layout::left_to_right(Align::Center),
+                            draw_info,
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), draw_pills);
+                    });
+                } else {
+                    ui.horizontal(draw_info);
+                    ui.add_space(4.0);
+                    ui.horizontal_wrapped(|ui| {
+                        draw_pills(ui);
+                    });
+                }
+            })
+            .response;
+
+        if !is_locked
+            && resp
+                .interact(egui::Sense::click())
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .clicked()
+        {
+            clicked = true;
+        }
+
+        clicked.then_some(drive.disk_number)
+    }
+
+    fn render_usb_auto_flash_modal(&mut self, ctx: &egui::Context) {
+        let Some(drive) = self.confirm_usb_auto_flash.clone() else {
+            return;
+        };
+
+        let lang = self.lang();
+        let iso_path = PathBuf::from(self.usb_iso_path_buf.trim());
+        let iso_name = iso_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("DarkSkull-Win11.iso");
+        let iso_size_str = iso_file_size(&iso_path)
+            .map(format_bytes)
+            .unwrap_or_else(|| tr(lang, "N/D", "N/A").to_string());
+        let letters_str = format_usb_drive_letters(&drive, lang);
+        let modal_w = 500.0_f32.min((ctx.screen_rect().width() - 40.0).max(320.0));
+
+        let mut close_modal = false;
+        let mut confirm_flash = false;
+
+        let modal_resp = egui::Modal::new(egui::Id::new("usb_auto_flash_confirm_modal"))
+            .backdrop_color(Color32::from_rgba_unmultiplied(5, 5, 10, 192))
+            .frame(
+                Frame::new()
+                    .fill(palette::BG_SURFACE)
+                    .stroke(Stroke::new(1.5, palette::BORDER_WINE_GLOW))
+                    .corner_radius(CornerRadius::same(10))
+                    .inner_margin(Margin::same(18)),
+            )
+            .show(ctx, |ui| {
+                ui.set_width(modal_w);
+
+                ui.horizontal_wrapped(|ui| {
+                    theme::status_pill(
+                        ui,
+                        tr(lang, "CONFIRMAÇÃO SEGURA", "SAFETY CONFIRMATION"),
+                        palette::DANGER_BRIGHT,
+                    );
+                    ui.label(
                         RichText::new(tr(
                             lang,
-                            "Nenhum pendrive USB seguro >= 8 GB selecionado/conectado. Conecte um pendrive >= 8 GB e clique em Atualizar Pendrives acima.",
-                            "No safe >= 8 GB USB drive detected/selected. Connect a >= 8 GB USB drive and click Refresh USB Drives above.",
+                            "Confirmar Auto-Configuração do Pendrive",
+                            "Confirm USB Drive Auto-Configuration",
                         ))
-                        .size(12.0)
-                        .color(palette::TEXT_MUTED),
-                    )
-                    .wrap(),
-                );
-            } else {
-                ui.label(
-                    RichText::new(tr(
-                        lang,
-                        "Selecione o pendrive alvo para gravação direta:",
-                        "Select target USB drive for direct flash:",
-                    ))
-                    .size(12.5)
-                    .color(palette::TEXT_SECONDARY)
-                    .strong(),
-                );
-                ui.add_space(4.0);
-                for drive in &safe_drives {
-                    let letters = if drive.drive_letters.is_empty() {
-                        tr(lang, "Sem letra", "No letter").to_string()
-                    } else {
-                        drive.drive_letters.join(", ")
-                    };
-                    let radio_lbl = format!(
-                        "Disk #{} • {} ({}) • {} • {}",
-                        drive.disk_number,
-                        drive.friendly_name,
-                        letters,
-                        format_bytes(drive.size_bytes),
-                        drive.bus_type
+                        .size(16.0)
+                        .color(palette::TEXT_PRIMARY)
+                        .strong(),
                     );
-                    let selected = self.selected_usb_disk == Some(drive.disk_number);
-                    if ui.radio(selected, radio_lbl).clicked() {
-                        self.selected_usb_disk = Some(drive.disk_number);
-                    }
-                }
-            }
+                });
 
-            let selected_safe = self.usb_drives.iter().find(|d| {
-                Some(d.disk_number) == self.selected_usb_disk
-                    && d.bus_type.eq_ignore_ascii_case("USB")
-                    && !d.is_system
-                    && !d.is_boot
-                    && d.meets_8gb_min
-            });
-
-            let disk_hint = selected_safe
-                .map(|d| format!("DISK {}", d.disk_number))
-                .unwrap_or_else(|| "DISK <N>".to_string());
-
-            let confirm_word = tr(lang, "GRAVAR", "FLASH");
-            let confirm_matches = selected_safe.is_some_and(|d| {
-                let c = self.usb_flash_confirm_buf.trim();
-                c.eq_ignore_ascii_case("GRAVAR")
-                    || c.eq_ignore_ascii_case("FLASH")
-                    || c.eq_ignore_ascii_case(&format!("DISK {}", d.disk_number))
-            });
-
-            ui.add_space(8.0);
-            ui.add(
-                egui::Label::new(
-                    RichText::new(format!(
-                        "{} {confirm_word} {} {disk_hint} {}:",
-                        tr(lang, "Confirmação obrigatória — digite", "Required confirmation — type"),
-                        tr(lang, "ou", "or"),
-                        tr(lang, "para confirmar formatação irreversível", "to confirm irreversible formatting"),
-                    ))
-                    .size(12.0)
-                    .color(palette::TEXT_SECONDARY)
-                    .strong(),
-                )
-                .wrap(),
-            );
-            ui.add_space(4.0);
-
-            let mut flash_clicked = false;
-            ui.horizontal(|ui| {
-                let avail_w = ui.available_width();
-                let gap = ui.spacing().item_spacing.x;
-                let btn_lbl = tr(
-                    lang,
-                    "Gravar ISO Direto no Pendrive USB",
-                    "Flash ISO Directly to USB Drive",
-                );
-                let galley = ui.painter().layout_no_wrap(
-                    btn_lbl.to_owned(),
-                    egui::FontId::proportional(12.5),
-                    Color32::PLACEHOLDER,
-                );
-                let btn_w = (galley.size().x + 28.0).max(84.0);
-                let input_outer_w = (avail_w - btn_w - gap).max(160.0);
-                let input_inner_w = (input_outer_w - 20.0).max(24.0);
-
-                ui.add(
-                    TextEdit::singleline(&mut self.usb_flash_confirm_buf)
-                        .font(egui::TextStyle::Monospace)
-                        .hint_text(format!("{confirm_word} / {disk_hint}"))
-                        .desired_width(input_inner_w)
-                        .min_size(vec2(input_outer_w, theme::CONTROL_HEIGHT))
-                        .margin(Margin::symmetric(10, 6)),
+                ui.add_space(10.0);
+                theme::full_width_card(
+                    ui,
+                    Frame::new()
+                        .fill(Color32::from_rgba_unmultiplied(190, 18, 60, 28))
+                        .stroke(Stroke::new(1.0, palette::DANGER_BRIGHT))
+                        .corner_radius(CornerRadius::same(8))
+                        .inner_margin(Margin::same(12)),
+                    |ui| {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(tr(
+                                    lang,
+                                    "Todos os dados deste pendrive USB serão apagados permanentemente (formatação automática GPT: 1 GB FAT32 EFI + NTFS).",
+                                    "All data on this USB flash drive will be permanently erased (automatic GPT format: 1 GB FAT32 EFI + NTFS).",
+                                ))
+                                .size(12.5)
+                                .color(palette::ACCENT_WINE_SOFT)
+                                .strong(),
+                            )
+                            .wrap(),
+                        );
+                    },
                 );
 
-                ui.add_enabled_ui(!busy && iso_exists && confirm_matches, |ui| {
-                    if theme::danger_button(ui, btn_lbl).clicked() {
-                        flash_clicked = true;
+                ui.add_space(10.0);
+                theme::full_width_card(
+                    ui,
+                    Frame::new()
+                        .fill(palette::BG_INPUT)
+                        .stroke(Stroke::new(1.0, palette::BORDER_SUBTLE))
+                        .corner_radius(CornerRadius::same(8))
+                        .inner_margin(Margin::same(12)),
+                    |ui| {
+                        let lbl_w = 108.0;
+                        theme::labeled_control_row(
+                            ui,
+                            tr(lang, "Disco Alvo", "Target Disk"),
+                            lbl_w,
+                            |ui| {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(format!(
+                                            "Disk #{} — {}",
+                                            drive.disk_number, drive.friendly_name
+                                        ))
+                                        .size(12.5)
+                                        .color(palette::TEXT_PRIMARY)
+                                        .strong(),
+                                    )
+                                    .wrap(),
+                                );
+                            },
+                        );
+                        theme::labeled_control_row(
+                            ui,
+                            tr(lang, "Unidade", "Drive Letter"),
+                            lbl_w,
+                            |ui| {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(&letters_str)
+                                            .size(12.5)
+                                            .monospace()
+                                            .color(palette::TEXT_PRIMARY),
+                                    )
+                                    .wrap(),
+                                );
+                            },
+                        );
+                        theme::labeled_control_row(
+                            ui,
+                            tr(lang, "Tamanho", "Size"),
+                            lbl_w,
+                            |ui| {
+                                ui.label(
+                                    RichText::new(format_bytes(drive.size_bytes))
+                                        .size(12.5)
+                                        .color(palette::SUCCESS)
+                                        .strong(),
+                                );
+                            },
+                        );
+                        theme::labeled_control_row(ui, "ISO", lbl_w, |ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(format!("{iso_name} ({iso_size_str})"))
+                                        .size(12.0)
+                                        .monospace()
+                                        .color(palette::TEXT_SECONDARY),
+                                )
+                                .wrap(),
+                            );
+                        });
+                    },
+                );
+
+                ui.add_space(14.0);
+                let can_confirm_modal =
+                    self.active_job.is_none() && iso_file_size(&iso_path).is_some();
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.add_enabled_ui(can_confirm_modal, |ui| {
+                        if theme::danger_button(
+                            ui,
+                            tr(
+                                lang,
+                                "Confirmar e Auto-Configurar Agora",
+                                "Confirm & Auto-Configure Now",
+                            ),
+                        )
+                        .clicked()
+                        {
+                            confirm_flash = true;
+                        }
+                    });
+                    if theme::secondary_button(ui, tr(lang, "Cancelar", "Cancel")).clicked() {
+                        close_modal = true;
                     }
                 });
             });
 
-            if flash_clicked {
-                if let Some(target_disk) = selected_safe {
-                    let confirmation = self.usb_flash_confirm_buf.trim().to_string();
-                    let disk_number = target_disk.disk_number;
-                    self.usb_flash_confirm_buf.clear();
-                    self.start_job(
-                        StudioJob::FlashUsbDirect {
-                            iso_path: iso_path_clean,
-                            disk_number,
-                            confirmation,
-                        },
-                        true,
-                    );
-                }
-            }
-        });
+        if confirm_flash && self.active_job.is_none() {
+            let confirmation = format!("DISK {}", drive.disk_number);
+            let disk_number = drive.disk_number;
+            self.confirm_usb_auto_flash = None;
+            self.start_job(
+                StudioJob::FlashUsbDirect {
+                    iso_path,
+                    disk_number,
+                    confirmation,
+                },
+                true,
+            );
+        } else if close_modal || modal_resp.should_close() {
+            self.confirm_usb_auto_flash = None;
+        }
     }
 
     // -------------------------------------------------------------------------
@@ -4640,7 +5000,91 @@ impl eframe::App for DarkSkullStudioApp {
                         ui.add_space(12.0);
                     });
             });
+
+        self.render_usb_auto_flash_modal(ctx);
     }
+}
+
+fn usb_action_availability(
+    busy: bool,
+    iso_bytes: Option<u64>,
+    selected_drive: Option<&UsbDriveInfo>,
+    primary_letter: Option<char>,
+) -> (bool, bool, bool) {
+    const USB_FLASH_MARGIN_BYTES: u64 = 256 * 1024 * 1024;
+    let iso_ok = iso_bytes.is_some_and(|b| b > 0);
+    let can_auto_flash = !busy
+        && iso_ok
+        && selected_drive.is_some_and(|d| {
+            d.meets_8gb_min
+                && iso_bytes
+                    .is_some_and(|b| d.size_bytes >= b.saturating_add(USB_FLASH_MARGIN_BYTES))
+        });
+    let can_root_copy = !busy && iso_ok && primary_letter.is_some();
+    let can_root_sync = !busy && primary_letter.is_some();
+    (can_auto_flash, can_root_copy, can_root_sync)
+}
+
+fn is_efi_stub_label(label: &str) -> bool {
+    let up = label.trim().to_ascii_uppercase();
+    up == "DARKSKULL_EFI"
+        || up == "VTOYEFI"
+        || up == "UEFI_NTFS"
+        || up == "EFI"
+        || up == "ESP"
+        || up.contains("EFI")
+}
+
+fn primary_usb_drive_letter(drive: &UsbDriveInfo) -> Option<char> {
+    let letters: Vec<char> = drive
+        .drive_letters
+        .iter()
+        .filter_map(|tok| tok.trim().chars().find(|c| c.is_ascii_alphabetic()))
+        .map(|c| c.to_ascii_uppercase())
+        .collect();
+    if letters.is_empty() {
+        return None;
+    }
+    if letters.len() == 1 {
+        return Some(letters[0]);
+    }
+
+    if drive.volume_labels.len() >= letters.len() {
+        let aligned_labels = &drive.volume_labels[..letters.len()];
+        if let Some((idx, _)) = aligned_labels.iter().enumerate().find(|(_, lbl)| {
+            let up = lbl.trim().to_ascii_uppercase();
+            up == "DARKSKULL_OS" || up == "VENTOY"
+        }) {
+            return Some(letters[idx]);
+        }
+        if let Some((idx, _)) = aligned_labels
+            .iter()
+            .enumerate()
+            .find(|(_, lbl)| !is_efi_stub_label(lbl))
+        {
+            return Some(letters[idx]);
+        }
+    }
+
+    Some(letters[0])
+}
+
+fn format_usb_drive_letters(drive: &UsbDriveInfo, lang: Language) -> String {
+    if drive.drive_letters.is_empty() {
+        return tr(lang, "Sem letra", "No letter").to_string();
+    }
+    let formatted: Vec<String> = drive
+        .drive_letters
+        .iter()
+        .map(|raw| {
+            raw.trim()
+                .chars()
+                .find(|c| c.is_ascii_alphabetic())
+                .map(|c| format!(r"{}:\", c.to_ascii_uppercase()))
+                .unwrap_or_else(|| raw.trim().to_string())
+        })
+        .collect();
+    formatted.join(", ")
 }
 
 fn tr<'a>(lang: Language, pt: &'a str, en: &'a str) -> &'a str {
@@ -5012,6 +5456,8 @@ mod tests {
                 is_system: true,
                 is_boot: true,
                 meets_8gb_min: true,
+                is_ventoy: false,
+                volume_labels: vec!["Windows".to_string()],
             },
             UsbDriveInfo {
                 disk_number: 2,
@@ -5023,6 +5469,21 @@ mod tests {
                 is_system: false,
                 is_boot: false,
                 meets_8gb_min: true,
+                is_ventoy: true,
+                volume_labels: vec!["Ventoy".to_string()],
+            },
+            UsbDriveInfo {
+                disk_number: 3,
+                friendly_name: "Kingston DataTraveler Dual".to_string(),
+                size_bytes: 32 * 1024 * 1024 * 1024,
+                drive_letters: vec!["F:".to_string(), "G:".to_string()],
+                bus_type: "USB".to_string(),
+                partition_style: "GPT".to_string(),
+                is_system: false,
+                is_boot: false,
+                meets_8gb_min: true,
+                is_ventoy: false,
+                volume_labels: vec!["DARKSKULL_EFI".to_string(), "DARKSKULL_OS".to_string()],
             },
         ];
         app.selected_usb_disk = Some(2);
@@ -5157,5 +5618,210 @@ mod tests {
         assert_eq!(app.tools.rufus.as_deref(), Some(rufus_exe.as_path()));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn primary_usb_drive_letter_and_formatting_prefer_data_partition() {
+        let dual = UsbDriveInfo {
+            disk_number: 4,
+            friendly_name: "Kingston Dual".to_string(),
+            size_bytes: 32 * 1024 * 1024 * 1024,
+            drive_letters: vec!["F:".to_string(), "G:".to_string()],
+            bus_type: "USB".to_string(),
+            partition_style: "GPT".to_string(),
+            is_system: false,
+            is_boot: false,
+            meets_8gb_min: true,
+            is_ventoy: false,
+            volume_labels: vec!["DARKSKULL_EFI".to_string(), "DARKSKULL_OS".to_string()],
+        };
+        assert_eq!(primary_usb_drive_letter(&dual), Some('G'));
+        assert_eq!(
+            format_usb_drive_letters(&dual, Language::PtBr),
+            r"F:\, G:\"
+        );
+
+        let ventoy = UsbDriveInfo {
+            disk_number: 5,
+            friendly_name: "Ventoy Stick".to_string(),
+            size_bytes: 16 * 1024 * 1024 * 1024,
+            drive_letters: vec!["E:".to_string()],
+            bus_type: "USB".to_string(),
+            partition_style: "MBR".to_string(),
+            is_system: false,
+            is_boot: false,
+            meets_8gb_min: true,
+            is_ventoy: true,
+            volume_labels: vec!["Ventoy".to_string(), "VTOYEFI".to_string()],
+        };
+        assert_eq!(primary_usb_drive_letter(&ventoy), Some('E'));
+
+        let ventoy_multi = UsbDriveInfo {
+            disk_number: 7,
+            friendly_name: "Ventoy Multi + Hidden VTOYEFI".to_string(),
+            size_bytes: 32 * 1024 * 1024 * 1024,
+            drive_letters: vec!["E:".to_string(), "F:".to_string()],
+            bus_type: "USB".to_string(),
+            partition_style: "GPT".to_string(),
+            is_system: false,
+            is_boot: false,
+            meets_8gb_min: true,
+            is_ventoy: true,
+            volume_labels: vec![
+                "Extras".to_string(),
+                "Ventoy".to_string(),
+                "VTOYEFI".to_string(),
+            ],
+        };
+        assert_eq!(primary_usb_drive_letter(&ventoy_multi), Some('F'));
+
+        let rufus_uefi_ntfs = UsbDriveInfo {
+            disk_number: 8,
+            friendly_name: "Rufus UEFI_NTFS Stick".to_string(),
+            size_bytes: 16 * 1024 * 1024 * 1024,
+            drive_letters: vec!["G:".to_string(), "H:".to_string()],
+            bus_type: "USB".to_string(),
+            partition_style: "GPT".to_string(),
+            is_system: false,
+            is_boot: false,
+            meets_8gb_min: true,
+            is_ventoy: false,
+            volume_labels: vec!["UEFI_NTFS".to_string(), "W11_DARKSKULL3".to_string()],
+        };
+        assert_eq!(primary_usb_drive_letter(&rufus_uefi_ntfs), Some('H'));
+
+        let unformatted = UsbDriveInfo {
+            disk_number: 6,
+            friendly_name: "RAW USB".to_string(),
+            size_bytes: 16 * 1024 * 1024 * 1024,
+            drive_letters: vec![],
+            bus_type: "USB".to_string(),
+            partition_style: "RAW".to_string(),
+            is_system: false,
+            is_boot: false,
+            meets_8gb_min: true,
+            is_ventoy: false,
+            volume_labels: vec![],
+        };
+        assert_eq!(primary_usb_drive_letter(&unformatted), None);
+        assert_eq!(
+            format_usb_drive_letters(&unformatted, Language::PtBr),
+            "Sem letra"
+        );
+        assert_eq!(
+            format_usb_drive_letters(&unformatted, Language::En),
+            "No letter"
+        );
+
+        // Unformatted >= 8 GB drive keeps Auto-Configure enabled while disabling Root Copy & Sync
+        let (auto_ok, root_ok, sync_ok) =
+            usb_action_availability(false, Some(6_000_000_000), Some(&unformatted), None);
+        assert!(auto_ok);
+        assert!(!root_ok);
+        assert!(!sync_ok);
+
+        // Formatted >= 8 GB drive with primary letter enables all 3 buttons
+        let (auto_f, root_f, sync_f) =
+            usb_action_availability(false, Some(6_000_000_000), Some(&dual), Some('G'));
+        assert!(auto_f);
+        assert!(root_f);
+        assert!(sync_f);
+
+        // Busy state disables all 3 buttons
+        let (auto_b, root_b, sync_b) =
+            usb_action_availability(true, Some(6_000_000_000), Some(&dual), Some('G'));
+        assert!(!auto_b);
+        assert!(!root_b);
+        assert!(!sync_b);
+    }
+
+    #[test]
+    fn unformatted_letterless_usb_renders_cleanly_without_panic() {
+        let ctx = egui::Context::default();
+        theme::install_windows_fonts(&ctx);
+        theme::apply_obsidian_theme(&ctx);
+
+        let mut app = DarkSkullStudioApp::new_with_ctx(&ctx);
+        app.usb_scanned_once = true;
+        app.active_tab = StudioTab::UsbRufus;
+        let raw_usb = UsbDriveInfo {
+            disk_number: 9,
+            friendly_name: "Unformatted USB 16GB".to_string(),
+            size_bytes: 16 * 1024 * 1024 * 1024,
+            drive_letters: vec![],
+            bus_type: "USB".to_string(),
+            partition_style: "RAW".to_string(),
+            is_system: false,
+            is_boot: false,
+            meets_8gb_min: true,
+            is_ventoy: false,
+            volume_labels: vec![],
+        };
+        app.usb_drives = vec![raw_usb];
+        app.selected_usb_disk = Some(9);
+
+        for lang in [Language::PtBr, Language::En] {
+            app.cfg.language = lang;
+            for (w, h) in [(980.0_f32, 660.0_f32), (1280.0_f32, 820.0_f32)] {
+                let raw = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        vec2(w, h),
+                    )),
+                    ..Default::default()
+                };
+                let _ = ctx.run(raw, |ctx| {
+                    app.render_sidebar(ctx);
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        app.render_top_bar(ui);
+                        app.render_usb_rufus_tab(ui);
+                    });
+                });
+            }
+        }
+    }
+
+    #[test]
+    fn usb_auto_flash_confirmation_modal_renders_cleanly_bilingual() {
+        let ctx = egui::Context::default();
+        theme::install_windows_fonts(&ctx);
+        theme::apply_obsidian_theme(&ctx);
+
+        let mut app = DarkSkullStudioApp::new_with_ctx(&ctx);
+        app.usb_scanned_once = true;
+        app.active_tab = StudioTab::UsbRufus;
+        let drive = UsbDriveInfo {
+            disk_number: 3,
+            friendly_name: "SanDisk Ultra Luxe 32GB USB 3.2".to_string(),
+            size_bytes: 31_000_000_000,
+            drive_letters: vec!["E:".to_string()],
+            bus_type: "USB".to_string(),
+            partition_style: "GPT".to_string(),
+            is_system: false,
+            is_boot: false,
+            meets_8gb_min: true,
+            is_ventoy: false,
+            volume_labels: vec!["DARKSKULL_OS".to_string()],
+        };
+        app.usb_drives = vec![drive.clone()];
+        app.selected_usb_disk = Some(3);
+        app.confirm_usb_auto_flash = Some(drive);
+
+        for lang in [Language::PtBr, Language::En] {
+            app.cfg.language = lang;
+            for (w, h) in [(980.0_f32, 660.0_f32), (1280.0_f32, 820.0_f32)] {
+                let raw = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        vec2(w, h),
+                    )),
+                    ..Default::default()
+                };
+                let _ = ctx.run(raw, |ctx| {
+                    app.render_usb_auto_flash_modal(ctx);
+                });
+                assert!(app.confirm_usb_auto_flash.is_some());
+            }
+        }
     }
 }

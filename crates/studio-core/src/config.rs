@@ -62,6 +62,10 @@ pub struct UsbDriveInfo {
     pub is_system: bool,
     pub is_boot: bool,
     pub meets_8gb_min: bool,
+    #[serde(default)]
+    pub is_ventoy: bool,
+    #[serde(default)]
+    pub volume_labels: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

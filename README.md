@@ -1,19 +1,20 @@
-# DarkSkull ISO Studio (`v1.1.0`)
+# DarkSkull ISO Studio (`v1.2.0`)
 
 <img src="crates/studio-ui/assets/darkskull_256.png" width="128" alt="DarkSkull ISO Studio Icon" />
 
-Native Windows 11 **Obsidian Dark & Wine-Red** ISO/WIM/ESD studio, **45-second `$OEM$` Fast Patcher**, `wimlib-imagex` engine, **1-click Bootable USB / Auto-Rufus Creator**, and **Dark Skull v3.4** builder written in pure Rust (`eframe` / `egui`).
+Native Windows 11 **Obsidian Dark & Wine-Red** ISO/WIM/ESD studio, **45-second `$OEM$` Fast Patcher**, `wimlib-imagex` engine, **1-Click Auto-Configure USB / Ventoy Root / 5s `$OEM$` Sync / Auto-Rufus**, and **Dark Skull v3.4** builder written in pure Rust (`eframe` / `egui`).
 
 ---
 
-## What's New in `v1.1.0`
+## What's New in `v1.2.0`
 
-- **New Tab — Pendrive / Rufus USB**:
-  - **Live USB Drive Detection**: Enumerates connected USB flash drives (`>= 8 GB` capacity guard, automatically locks system/boot disks against accidental formatting).
-  - **Method 1 (Recommended) — Official Auto-Rufus (1 Click)**: Automatically downloads signed official **Rufus 4.16 Portable** (`~1.9 MB` from `pbatard/rufus`, Authenticode + `rufus.app` verified) if missing and launches it with your Dark Skull ISO pre-loaded (`-i <iso>`), alongside a clear **3-step illustrated guide** (`GPT + NTFS` + uncheck Rufus User Experience prompts so Dark Skull `Autounattend.xml` stays conflict-free).
-  - **Method 2 (No External Tools) — Native UEFI Direct Flasher**: Formats the selected `>= 8 GB` USB drive as GPT with dual partitions (`1 GB FAT32` UEFI boot + `NTFS` ISO payload for `> 4 GB` `install.esd`) after explicit destructive-write confirmation.
-- **Custom DarkSkull Windows Icon & Branding**: Embedded `darkskull.ico` taskbar/executable icon + `64x64` RGBA sidebar brand crest.
-- **Responsive Fluent 2 Obsidian Layout**: 100% full-width cards (`full_width_card`), zero-clipping responsive path inputs (`path_picker_row`), automatic 2-column / 1-column stacking at `980x660`+, WCAG AA dark-on-amber/emerald progress bar contrast, and crisp unchecked checkbox borders.
+- **1-Click Pendrive / USB Auto-Configurator (`Pendrive / Rufus USB` & Dashboard Hero CTA)**:
+  - **Auto-Configure USB Drive (1 Click — Native UEFI Bootable)**: Auto-selects the first safe `>= 8 GB` USB drive and opens a clean Obsidian/Wine confirmation modal (zero manual keyword typing) before formatting dual-partition GPT (`1 GB FAT32 EFI` + `NTFS`) and copying bootable Dark Skull media.
+  - **1-Click Copy ISO to USB Root (`X:\`) + Ventoy Detection**: Detects **Ventoy** USB sticks automatically with a violet `Ventoy` badge and recommendation, copying only the `.iso` directly to the USB root without touching existing files.
+  - **5-Second Root `$OEM$` Sync (`X:\`)**: Updates `Autounattend.xml`, `ei.cfg`, `SetupComplete.cmd`, `Fix-VMwareNat.ps1`, and `Tools\` straight onto an already-flashed Windows USB pendrive in `~5s` without re-flashing the whole ISO.
+  - **Official Auto-Rufus (Optional — UEFI + Legacy BIOS MBR)**: Clean optional card with auto-download of signed **Rufus 4.16 Portable**, ISO pre-load (`-i`), and 3-step illustrated guide.
+- **Dashboard Quick Access**: Dedicated **`Auto-Configurar Pendrive (USB)`** hero CTA right next to **`Fast Patch ISO ($OEM$, ~45s)`** that jumps straight to the USB setup tab and scans connected USB drives.
+- **Responsive Fluent 2 Obsidian Layout**: Full-width cards (`full_width_card`), zero-clipping responsive path inputs (`path_picker_row`), automatic 2-column / 1-column stacking at `980x660`+, WCAG AA contrast, and crisp unchecked checkbox borders.
 
 ---
 
@@ -45,8 +46,8 @@ Traditional offline Windows ISO builders re-open `install.esd`, mount via DISM, 
 
 ## Studio Workspace Tabs
 
-1. **Dashboard & Patch (`~45s`)** — Full-width responsive path pickers (`Work Root`, `Base ISO`, `Target ISO`, `Output Dir`), toolchain detection pills (`DISM`, `oscdimg.exe`, `wimlib-imagex`, `ViVeTool`, `Rufus`), live Rufus 8 GB capacity bar, and 1-click Fast Patch / Flash to USB / Full Build CTAs.
-2. **Pendrive / Rufus USB** — Live USB drive detection (`>= 8 GB` & system-disk lock), **Method 1**: 1-click official **Rufus 4.16 Portable** auto-download & launch with ISO + 3-step illustrated guide, and **Method 2**: native dual-partition GPT UEFI (`FAT32 + NTFS`) direct USB flasher with confirmation guard.
+1. **Dashboard & Patch (`~45s`)** — Full-width responsive path pickers (`Work Root`, `Base ISO`, `Target ISO`, `Output Dir`), toolchain detection pills (`DISM`, `oscdimg.exe`, `wimlib-imagex`, `ViVeTool`, `Rufus`), live Rufus 8 GB capacity bar, and 1-click **Fast Patch ISO** / **Auto-Configure USB Drive** / **Full Build** CTAs.
+2. **Pendrive / Rufus USB** — Live USB drive detection (`>= 8 GB`, Ventoy badge & system-disk lock), **1-Click Auto-Configure USB** (centered confirmation modal + dual-partition GPT UEFI `FAT32 + NTFS`), **1-Click Copy ISO to Root (`X:\`)** for Ventoy, **5s Root `$OEM$` Sync (`X:\`)**, and optional **Official Auto-Rufus 4.16 Portable** with 3-step illustrated guide.
 3. **Tweaks v3.4** — All 27 `FeatureToggles` grouped into 4 responsive cards with locked *MANTIDOS* safelist badges and 1-click staging regeneration or direct `~45s` ISO patch.
 4. **Apps & Payloads** — Live `payload-manifest.json` inspection table (`Product`, `FileName`, `Phase`, `Profile`, `Size`, `Signature`, `SHA-256`) + 1-click Official Catalog Downloader (`Ghost Uninstaller`, `WinMemoryCleaner`, `ShareX`, `WinGet`, `Defender Kit`, `wimlib-imagex`, `Rufus Portable`).
 5. **WIM / ESD & Updates** — `<1s` ISO/WIM/ESD image inspector, `~2s` mountless `wimlib update` directory injection, multi-threaded `--solid` ESD exporter, and staged `Updates\` scanner.
