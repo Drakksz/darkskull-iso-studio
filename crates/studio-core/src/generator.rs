@@ -96,7 +96,7 @@ pub fn generate_autounattend_xml(features: &FeatureToggles) -> String {
     xml.push_str("        <SynchronousCommand wcm:action=\"add\">\r\n");
     xml.push_str("          <Order>1</Order>\r\n");
     xml.push_str("          <Description>Dark Skull v3.4: Wallpaper, Sophia Script, Offline Apps e Online Apps (pt-BR)</Description>\r\n");
-    xml.push_str("          <CommandLine>cmd.exe /c start \"Dark Skull v3 Setup\" powershell.exe -NoProfile -ExecutionPolicy Bypass -File \"C:\\ProgramData\\DarkSkull\\Tools\\FirstLogon-DarkSkull.ps1\"</CommandLine>\r\n");
+    xml.push_str("          <CommandLine>cmd.exe /c start \"Dark Skull v3 Setup\" cmd.exe /c \"powershell.exe -NoProfile -ExecutionPolicy Bypass -File &quot;C:\\ProgramData\\DarkSkull\\Tools\\FirstLogon-DarkSkull.ps1&quot; || pause\"</CommandLine>\r\n");
     xml.push_str("          <RequiresUserInput>false</RequiresUserInput>\r\n");
     xml.push_str("        </SynchronousCommand>\r\n");
     xml.push_str("      </FirstLogonCommands>\r\n");
@@ -119,6 +119,7 @@ pub fn generate_setup_complete_cmd(features: &FeatureToggles) -> String {
         r#"if not exist "%LOGDIR%" mkdir "%LOGDIR%""#.into(),
         String::new(),
         r#"echo [%DATE% %TIME%] Dark Skull v3.4 SetupComplete (Pre-OOBE machine installs) >> "%LOGFILE%""#.into(),
+        r#"set "DISM_ASSOC_RC=-1""#.into(),
         String::new(),
     ];
 
@@ -143,18 +144,18 @@ pub fn generate_setup_complete_cmd(features: &FeatureToggles) -> String {
         lines.push(String::new());
 
         lines.push(":: 2. Google Chrome Enterprise x64 + Import-DefaultAppAssociations ANTES do UCPD bloquear UserChoice no logon".into());
-        lines.push(r#"if exist "%INST%\googlechromestandaloneenterprise64.msi" ("#.into());
-        lines.push(r#"    echo [%DATE% %TIME%] Instalando Google Chrome Enterprise 64-bit... >> "%LOGFILE%""#.into());
-        lines.push(r#"    start "" /wait "%SystemRoot%\System32\msiexec.exe" /i "%INST%\googlechromestandaloneenterprise64.msi" /qn /norestart /l*v "%LOGDIR%\googlechromestandaloneenterprise64.msi.log""#.into());
-        lines.push(r#"    echo [%DATE% %TIME%] Chrome MSI ExitCode=%errorlevel% >> "%LOGFILE%""#.into());
+        lines.push(r#"if not exist "%INST%\googlechromestandaloneenterprise64.msi" goto :AFTER_CHROME"#.into());
+        lines.push(r#"echo [%DATE% %TIME%] Instalando Google Chrome Enterprise 64-bit... >> "%LOGFILE%""#.into());
+        lines.push(r#"start "" /wait "%SystemRoot%\System32\msiexec.exe" /i "%INST%\googlechromestandaloneenterprise64.msi" /qn /norestart /l*v "%LOGDIR%\googlechromestandaloneenterprise64.msi.log""#.into());
+        lines.push(r#"echo [%DATE% %TIME%] Chrome MSI ExitCode=%errorlevel% >> "%LOGFILE%""#.into());
         if features.chrome_default_browser_pre_oobe {
-            lines.push(r#"    if exist "%DSROOT%\DefaultApps-Chrome.xml" ("#.into());
-            lines.push(r#"        echo [%DATE% %TIME%] Aplicando DefaultApps-Chrome.xml via DISM... >> "%LOGFILE%""#.into());
-            lines.push(r#"        "%SystemRoot%\System32\dism.exe" /Online /Import-DefaultAppAssociations:"%DSROOT%\DefaultApps-Chrome.xml" >> "%LOGFILE%" 2>&1"#.into());
-            lines.push(r#"        echo [%DATE% %TIME%] DISM DefaultAppAssociations ExitCode=%errorlevel% >> "%LOGFILE%""#.into());
-            lines.push("    )".into());
+            lines.push(r#"if not exist "%DSROOT%\DefaultApps-Chrome.xml" goto :AFTER_CHROME"#.into());
+            lines.push(r#"echo [%DATE% %TIME%] Aplicando DefaultApps-Chrome.xml via DISM... >> "%LOGFILE%""#.into());
+            lines.push(r#""%SystemRoot%\System32\dism.exe" /Online /Import-DefaultAppAssociations:"%DSROOT%\DefaultApps-Chrome.xml" >> "%LOGFILE%" 2>&1"#.into());
+            lines.push(r#"set "DISM_ASSOC_RC=%errorlevel%""#.into());
+            lines.push(r#"echo [%DATE% %TIME%] DISM DefaultAppAssociations ExitCode=%DISM_ASSOC_RC% >> "%LOGFILE%""#.into());
         }
-        lines.push(")".into());
+        lines.push(":AFTER_CHROME".into());
         lines.push(String::new());
 
         lines.push(":: 3. WinRAR x64 pt-BR".into());
@@ -166,10 +167,12 @@ pub fn generate_setup_complete_cmd(features: &FeatureToggles) -> String {
         lines.push(String::new());
     } else if features.chrome_default_browser_pre_oobe {
         lines.push(":: Import-DefaultAppAssociations (Chrome pre-OOBE)".into());
-        lines.push(r#"if exist "%DSROOT%\DefaultApps-Chrome.xml" ("#.into());
-        lines.push(r#"    echo [%DATE% %TIME%] Aplicando DefaultApps-Chrome.xml via DISM... >> "%LOGFILE%""#.into());
-        lines.push(r#"    "%SystemRoot%\System32\dism.exe" /Online /Import-DefaultAppAssociations:"%DSROOT%\DefaultApps-Chrome.xml" >> "%LOGFILE%" 2>&1"#.into());
-        lines.push(")".into());
+        lines.push(r#"if not exist "%DSROOT%\DefaultApps-Chrome.xml" goto :AFTER_CHROME_ASSOC"#.into());
+        lines.push(r#"echo [%DATE% %TIME%] Aplicando DefaultApps-Chrome.xml via DISM... >> "%LOGFILE%""#.into());
+        lines.push(r#""%SystemRoot%\System32\dism.exe" /Online /Import-DefaultAppAssociations:"%DSROOT%\DefaultApps-Chrome.xml" >> "%LOGFILE%" 2>&1"#.into());
+        lines.push(r#"set "DISM_ASSOC_RC=%errorlevel%""#.into());
+        lines.push(r#"echo [%DATE% %TIME%] DISM DefaultAppAssociations ExitCode=%DISM_ASSOC_RC% >> "%LOGFILE%""#.into());
+        lines.push(":AFTER_CHROME_ASSOC".into());
         lines.push(String::new());
     }
 
@@ -196,12 +199,15 @@ pub fn generate_setup_complete_cmd(features: &FeatureToggles) -> String {
     lines.push(String::new());
 
     lines.push(":: 7. Flag para FirstLogon-DarkSkull.ps1 pular instalacoes de maquina ja concluidas".into());
-    lines.push(r#"echo done %DATE% %TIME% > "%LOGDIR%\setupcomplete-done.flag""#.into());
+    lines.push("(".into());
+    lines.push(r#"    echo done %DATE% %TIME%"#.into());
+    lines.push(r#"    echo CHROME_ASSOC_RC=%DISM_ASSOC_RC%"#.into());
+    lines.push(r#") > "%LOGDIR%\setupcomplete-done.flag""#.into());
     lines.push(String::new());
 
     lines.push(":: 8. Fallback RunOnce apenas se a instalacao ocorrer sem Autounattend.xml (evita corrida com FirstLogonCommands)".into());
     lines.push(r#"if not exist "%SystemRoot%\Panther\Unattend.xml" ("#.into());
-    lines.push(r#"    reg.exe ADD "HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\RunOnce" /v "!DarkSkullFirstLogon" /t REG_SZ /d "powershell.exe -NoProfile -ExecutionPolicy Bypass -File \"C:\ProgramData\DarkSkull\Tools\FirstLogon-DarkSkull.ps1\"" /f >> "%LOGFILE%" 2>&1"#.into());
+    lines.push(r#"    reg.exe ADD "HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\RunOnce" /v "!DarkSkullFirstLogon" /t REG_SZ /d "cmd.exe /c \"powershell.exe -NoProfile -ExecutionPolicy Bypass -File \"C:\ProgramData\DarkSkull\Tools\FirstLogon-DarkSkull.ps1\" ^|^| pause\"" /f >> "%LOGFILE%" 2>&1"#.into());
     lines.push(")".into());
     lines.push(String::new());
 
@@ -743,6 +749,7 @@ mod tests {
         assert!(full.contains("BypassNRO"));
         assert!(full.contains(r"C:\ProgramData\DarkSkull\Tools\ViVeTool\ViVeTool.exe /disable /id:60813048 /store:both"));
         assert!(full.contains("FirstLogon-DarkSkull.ps1"));
+        assert!(full.contains("|| pause"));
         assert!(full.contains("pt-BR"));
         assert!(!full.starts_with('\u{FEFF}'));
         assert!(!full.replace("\r\n", "").contains('\n'));
@@ -775,8 +782,10 @@ mod tests {
         assert!(cmd.contains("*S-1-5-32-545:(OI)(CI)RX"));
         assert!(!cmd.contains("BUILTIN\\Administrators"));
         assert!(cmd.contains("setupcomplete-done.flag"));
+        assert!(cmd.contains("CHROME_ASSOC_RC=%DISM_ASSOC_RC%"));
         assert!(cmd.contains(r#"if not exist "%SystemRoot%\Panther\Unattend.xml""#));
         assert!(cmd.contains("!DarkSkullFirstLogon"));
+        assert!(cmd.contains("^|^| pause"));
         assert!(!cmd.replace("\r\n", "").contains('\n'));
     }
 
